@@ -155,6 +155,7 @@ public final class SessionLog {
             if (event.getWorld() == null || !event.getWorld().isRemote) {
                 return;
             }
+            TerrainHooks.onWorldUnload();
             Diagnostics.flushNow("world unloaded, dimension "
                     + event.getWorld().provider.getDimension());
         }

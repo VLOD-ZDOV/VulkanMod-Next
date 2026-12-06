@@ -240,11 +240,18 @@ public final class DynamicLights {
         double dz0 = z - originZ;
         for (int i = 0; i < count; i++) {
             int base = i * 4;
+            float maxReach = LIGHTS[base + 3] - best;
+            if (maxReach <= 0.0f) {
+                continue;
+            }
             double dx = LIGHTS[base] - dx0;
             double dy = LIGHTS[base + 1] - dy0;
             double dz = LIGHTS[base + 2] - dz0;
-            double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            float level = (float) (LIGHTS[base + 3] - distance);
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq >= (double) maxReach * maxReach) {
+                continue;
+            }
+            float level = (float) (LIGHTS[base + 3] - Math.sqrt(distSq));
             if (level > best) {
                 best = level;
             }

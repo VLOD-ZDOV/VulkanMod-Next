@@ -902,6 +902,25 @@ public final class VkContext {
         }
     }
 
+    public synchronized boolean isSceneToneAvailable() {
+        return terrainRenderer != null && terrainRenderer.isSceneToneAvailable();
+    }
+
+    public synchronized void onWorldUnload() {
+        if (!initialized) {
+            return;
+        }
+        if (device != null && !VkTerrainRenderer.cardStoppedAnswering) {
+            vkDeviceWaitIdle(device);
+        }
+        if (chunkMirror != null) {
+            chunkMirror.flushRetired(Long.MAX_VALUE);
+        }
+        if (terrainRenderer != null) {
+            terrainRenderer.onWorldUnload();
+        }
+    }
+
     public void applySceneTone(int sceneGlTexture) {
         VkTerrainRenderer renderer = terrainRenderer;
         if (initialized && renderer != null) {
@@ -1099,6 +1118,18 @@ public final class VkContext {
         }
     }
 
+    public synchronized void setSeaLevel(int level) {
+        if (initialized && interopCapable) {
+            terrainRenderer().setSeaLevel(level);
+        }
+    }
+
+    public synchronized void updateClouds(int glTexture, float height, float driftBlocks) {
+        if (initialized && interopCapable) {
+            terrainRenderer().setCloudState(glTexture, height, driftBlocks);
+        }
+    }
+
     /**
      * The carried and nearby light sources for the coming frame, four floats
      * each: position relative to the camera, then level. Copied by the
@@ -1113,6 +1144,12 @@ public final class VkContext {
     public synchronized void updateCameraOffset(float[] offset) {
         if (initialized && interopCapable) {
             terrainRenderer().setCameraOffset(offset);
+        }
+    }
+
+    public synchronized void updateViewMatrices(float[] modelView, float[] projection) {
+        if (initialized && interopCapable) {
+            terrainRenderer().setViewMatrices(modelView, projection);
         }
     }
 

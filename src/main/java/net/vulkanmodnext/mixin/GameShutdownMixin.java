@@ -1,6 +1,7 @@
 package net.vulkanmodnext.mixin;
 
 import net.minecraft.client.Minecraft;
+import net.vulkanmodnext.client.RenderScale;
 import net.vulkanmodnext.client.TerrainHooks;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -28,6 +29,7 @@ public abstract class GameShutdownMixin {
 
     @Inject(method = "shutdownMinecraftApplet", at = @At("HEAD"))
     private void vulkanmodnext$closeVulkan(CallbackInfo ci) {
+        RenderScale.destroy();
         TerrainHooks.shutdown();
     }
 }

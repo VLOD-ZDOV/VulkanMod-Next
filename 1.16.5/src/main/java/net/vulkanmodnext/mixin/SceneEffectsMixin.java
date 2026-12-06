@@ -30,6 +30,6 @@ public abstract class SceneEffectsMixin {
                     args = "ldc=hand"))
     private void vulkanmodnext$sceneEffects(float partialTicks, long finishNanos,
                                            MatrixStack matrices, CallbackInfo ci) {
-        TerrainFrame.applySceneEffects();
+        TerrainFrame.applySceneEffects(matrices);
     }
 }

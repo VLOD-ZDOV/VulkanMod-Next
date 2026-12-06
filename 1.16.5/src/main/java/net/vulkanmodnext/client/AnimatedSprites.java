@@ -108,6 +108,9 @@ public final class AnimatedSprites {
      * safe direction. Shared by the builder threads, hence the lock.
      */
     private static final Map<Object, long[]> BY_STATE = new IdentityHashMap<>();
+    private static final long[] EMPTY_MASK = new long[0];
+    private static final long[] EMPTY_CHUNK_MASK = new long[0];
+    private static volatile int indexGeneration;
 
     private static final ThreadLocal<Build> BUILDING = new ThreadLocal<>();
 
@@ -157,6 +160,7 @@ public final class AnimatedSprites {
             }
         }
         synchronized (BY_STATE) {
+            indexGeneration++;
             BY_STATE.clear();
             position = at;
             words = count;
@@ -207,6 +211,10 @@ public final class AnimatedSprites {
         if (ofState == null) {
             ofState = blockMask(state);
         }
+        if (ofState.length == 0) {
+            return;
+        }
+        build.hasAny = true;
         build.or(ofState);
     }
 
@@ -223,6 +231,10 @@ public final class AnimatedSprites {
         if (ofFluid == null) {
             ofFluid = fluidMask(fluid, world, pos);
         }
+        if (ofFluid.length == 0) {
+            return;
+        }
+        build.hasAny = true;
         build.or(ofFluid);
     }
 
@@ -232,7 +244,7 @@ public final class AnimatedSprites {
         if (build == null || build.mask == null) {
             return null;
         }
-        long[] mask = build.mask;
+        long[] mask = build.hasAny ? build.mask : EMPTY_CHUNK_MASK;
         build.mask = null;
         build.reset();
         return mask;
@@ -255,6 +267,9 @@ public final class AnimatedSprites {
         for (int i = 0; i < sections.size(); i++) {
             long[] mask = ((SpriteMarked) ((net.vulkanmodnext.mixin.ChunkRenderAccess) sections.get(i))
                     .vulkanmodnext$chunk().getCompiledChunk()).vulkanmodnext$animatedSprites();
+            if (mask == EMPTY_CHUNK_MASK) {
+                continue;
+            }
             if (mask == null || mask.length != count) {
                 // Built before this was switched on, or before the atlas was
                 // last reloaded. Nothing is known about it, so nothing may be
@@ -356,7 +371,17 @@ public final class AnimatedSprites {
      * a block does not know its textures, and one state can carry a different
      * model in every resource pack. Everything is set on any failure at all.
      */
+    private static boolean hasAnyBits(long[] mask) {
+        for (long word : mask) {
+            if (word != 0L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static long[] blockMask(BlockState state) {
+        int generation = indexGeneration;
         long[] mask = new long[words];
         try {
             IBakedModel model = Minecraft.getInstance().getBlockRenderer().getBlockModel(state);
@@ -370,8 +395,13 @@ public final class AnimatedSprites {
         } catch (Throwable t) {
             java.util.Arrays.fill(mask, -1L);
         }
+        if (!hasAnyBits(mask)) {
+            mask = EMPTY_MASK;
+        }
         synchronized (BY_STATE) {
-            BY_STATE.put(state, mask);
+            if (generation == indexGeneration) {
+                BY_STATE.put(state, mask);
+            }
         }
         return mask;
     }
@@ -381,6 +411,7 @@ public final class AnimatedSprites {
      * Forge is what covers a mod's fluid as well as water and lava.
      */
     private static long[] fluidMask(FluidState fluid, IBlockDisplayReader world, BlockPos pos) {
+        int generation = indexGeneration;
         long[] mask = new long[words];
         try {
             TextureAtlasSprite[] used = ForgeHooksClient.getFluidSprites(world, pos, fluid);
@@ -394,8 +425,13 @@ public final class AnimatedSprites {
         } catch (Throwable t) {
             java.util.Arrays.fill(mask, -1L);
         }
+        if (!hasAnyBits(mask)) {
+            mask = EMPTY_MASK;
+        }
         synchronized (BY_STATE) {
-            BY_STATE.put(fluid, mask);
+            if (generation == indexGeneration) {
+                BY_STATE.put(fluid, mask);
+            }
         }
         return mask;
     }
@@ -428,10 +464,12 @@ public final class AnimatedSprites {
     private static final class Build {
 
         long[] mask;
+        boolean hasAny;
         private Object[] seen = new Object[128];
         private int seenCount;
 
         void reset() {
+            hasAny = false;
             if (seenCount != 0) {
                 java.util.Arrays.fill(seen, null);
                 seenCount = 0;

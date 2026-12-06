@@ -146,6 +146,8 @@ public final class MaterialRuns {
          * through one cache line cost more than the recording it was counting.
          */
         private int blocks;
+        private IBlockState lastState;
+        private int lastMaterial;
 
         /** Records that vertices up to {@code endVertex} are of this material. */
         void extend(int endVertex, int material) {
@@ -169,6 +171,7 @@ public final class MaterialRuns {
             count = 0;
             blocks = 0;
             openMaterial = -1;
+            lastState = null;
         }
 
         public int count() {
@@ -190,6 +193,7 @@ public final class MaterialRuns {
     }
 
     private static final Map<BufferBuilder, Table> TABLES = new ConcurrentHashMap<>();
+    private static final Map<IBlockState, Integer> STATE_MATERIALS = new ConcurrentHashMap<>();
 
     private static final AtomicLong blocks = new AtomicLong();
     private static final AtomicLong tables = new AtomicLong();
@@ -218,7 +222,20 @@ public final class MaterialRuns {
                 table = raced;
             }
         }
-        table.extend(endVertex, materialOf(state));
+        int material;
+        if (state == table.lastState) {
+            material = table.lastMaterial;
+        } else {
+            Integer cached = STATE_MATERIALS.get(state);
+            if (cached == null) {
+                cached = materialOf(state);
+                STATE_MATERIALS.putIfAbsent(state, cached);
+            }
+            material = cached;
+            table.lastState = state;
+            table.lastMaterial = material;
+        }
+        table.extend(endVertex, material);
     }
 
     /**

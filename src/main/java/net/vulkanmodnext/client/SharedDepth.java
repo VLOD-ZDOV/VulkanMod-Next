@@ -135,6 +135,16 @@ public final class SharedDepth {
         }
     }
 
+    /** Puts the game's own renderbuffer back if this class attached to {@code frame}. */
+    public static void releaseFor(Framebuffer frame) {
+        if (!attached || frame == null || frame.framebufferObject != knownFramebuffer) {
+            return;
+        }
+        restore(frame);
+        attached = false;
+        knownTexture = 0;
+    }
+
     /** Puts the game's own renderbuffer back, if this class ever took it down. */
     public static void release() {
         Minecraft mc = Minecraft.getMinecraft();

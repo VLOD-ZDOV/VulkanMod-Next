@@ -220,11 +220,47 @@ public final class BlockLightSources {
      * the loop happened to reach first while the torch two blocks away was
      * never looked at.
      */
+    private static int cachedRadius = -1;
+    private static int[] cachedOffsets = new int[0];
+
+    private static void ensureOffsets(int radius) {
+        if (radius == cachedRadius) {
+            return;
+        }
+        int step = Math.min(63, (radius + 15) >> 4);
+        int side = step * 2 + 1;
+        int total = side * side * side;
+        long[] order = new long[total];
+        int n = 0;
+        for (int dsx = -step; dsx <= step; dsx++) {
+            for (int dsz = -step; dsz <= step; dsz++) {
+                for (int dsy = -step; dsy <= step; dsy++) {
+                    long d2 = (long) dsx * dsx + (long) dsy * dsy + (long) dsz * dsz;
+                    long packed = ((dsx + 64L) & 0x7FL) << 14
+                            | ((dsz + 64L) & 0x7FL) << 7
+                            | ((dsy + 64L) & 0x7FL);
+                    order[n++] = (d2 << 24) | packed;
+                }
+            }
+        }
+        Arrays.sort(order, 0, n);
+        int[] offsets = new int[n * 3];
+        for (int i = 0; i < n; i++) {
+            long p = order[i];
+            offsets[i * 3] = (int) ((p >>> 14) & 0x7FL) - 64;
+            offsets[i * 3 + 1] = (int) (p & 0x7FL) - 64;
+            offsets[i * 3 + 2] = (int) ((p >>> 7) & 0x7FL) - 64;
+        }
+        cachedOffsets = offsets;
+        cachedRadius = radius;
+    }
+
     private static boolean beginSweep(double viewX, double viewY, double viewZ, int radius) {
         ClientWorld world = Minecraft.getInstance().level;
         if (world == null) {
             return false;
         }
+        ensureOffsets(radius);
         int centreX = (int) Math.floor(viewX);
         int centreY = (int) Math.floor(viewY);
         int centreZ = (int) Math.floor(viewZ);
@@ -234,36 +270,29 @@ public final class BlockLightSources {
         int maxSectionZ = (centreZ + radius) >> 4;
         int minSectionY = Math.max(0, (centreY - radius) >> 4);
         int maxSectionY = Math.min(15, (centreY + radius) >> 4);
-
-        int needed = (maxSectionX - minSectionX + 1)
-                * (maxSectionZ - minSectionZ + 1)
-                * (maxSectionY - minSectionY + 1);
-        if (needed <= 0) {
-            return false;
-        }
-        if (queue.length < needed) {
-            queue = new long[needed];
-        }
         int centreSectionX = centreX >> 4;
+        int centreSectionY = centreY >> 4;
         int centreSectionZ = centreZ >> 4;
-        queueLength = 0;
-        for (int sx = minSectionX; sx <= maxSectionX; sx++) {
-            for (int sz = minSectionZ; sz <= maxSectionZ; sz++) {
-                for (int sy = minSectionY; sy <= maxSectionY; sy++) {
-                    double dx = (sx << 4) + 8 - viewX;
-                    double dy = (sy << 4) + 8 - viewY;
-                    double dz = (sz << 4) + 8 - viewZ;
-                    long distance = (long) (dx * dx + dy * dy + dz * dz);
-                    // Section coordinates relative to the middle one, so the
-                    // whole entry fits beneath the distance that sorts it.
-                    long payload = ((sx - centreSectionX + 64) & 0x7FL) << 11
-                            | ((sz - centreSectionZ + 64) & 0x7FL) << 4
-                            | (sy & 0xFL);
-                    queue[queueLength++] = (distance << 32) | payload;
-                }
-            }
+
+        int maxCount = cachedOffsets.length / 3;
+        if (queue.length < maxCount) {
+            queue = new long[maxCount];
         }
-        Arrays.sort(queue, 0, queueLength);
+        queueLength = 0;
+        for (int i = 0; i < cachedOffsets.length; i += 3) {
+            int sx = centreSectionX + cachedOffsets[i];
+            int sy = centreSectionY + cachedOffsets[i + 1];
+            int sz = centreSectionZ + cachedOffsets[i + 2];
+            if (sx < minSectionX || sx > maxSectionX
+                    || sy < minSectionY || sy > maxSectionY
+                    || sz < minSectionZ || sz > maxSectionZ) {
+                continue;
+            }
+            long payload = ((sx - centreSectionX + 64) & 0x7FL) << 11
+                    | ((sz - centreSectionZ + 64) & 0x7FL) << 4
+                    | (sy & 0xFL);
+            queue[queueLength++] = payload;
+        }
         queueAt = 0;
         buildCount = 0;
         buildX = viewX;

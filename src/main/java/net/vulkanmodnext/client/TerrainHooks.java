@@ -59,6 +59,17 @@ public final class TerrainHooks {
         }
         return VulkanLoader.bridgeIfReady();
     }
+
+    /** True once Vulkan initialization succeeded and no fatal failure occurred. */
+    public static boolean isVulkanReady() {
+        VulkanBridge bridge = liveBridge();
+        return bridge != null && bridge.isInitialized();
+    }
+
+    /** True when terrain is actively routed through Vulkan rather than OpenGL fallback. */
+    public static boolean isTerrainActive() {
+        return !broken && terrainEnabled() && !incompatibleRenderer && isVulkanReady();
+    }
     private static boolean compatibilityChecked;
     private static boolean incompatibleRenderer;
     private static boolean atlasUploaded;
@@ -521,6 +532,7 @@ public final class TerrainHooks {
                 glQueryFrames++;
                 bridge.updateFogState(FOG);
                 bridge.updateCameraOffset(CAMERA_OFFSET);
+                bridge.updateViewMatrices(MV, PROJ);
                 DynamicLights.gather(viewX, viewY, viewZ);
                 bridge.updateDynamicLights(DynamicLights.lights(), DynamicLights.count());
                 captureSun(mc);
@@ -954,8 +966,18 @@ public final class TerrainHooks {
      * than the same condition written twice.
      */
     public static boolean sceneEffectsWillRun() {
+        Minecraft mc = Minecraft.getMinecraft();
         VulkanBridge bridge = liveBridge();
-        return bridge != null && VulkanConfig.isTerrainEnabled() && bridge.isSceneToneAvailable();
+        return mc != null && mc.world != null
+                && bridge != null && VulkanConfig.isTerrainEnabled()
+                && bridge.isSceneToneAvailable();
+    }
+
+    public static void onWorldUnload() {
+        VulkanBridge bridge = liveBridge();
+        if (bridge != null && bridge.isInitialized()) {
+            bridge.onWorldUnload();
+        }
     }
 
     /**

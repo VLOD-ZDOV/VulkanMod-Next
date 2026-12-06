@@ -132,7 +132,11 @@ public final class AnimatedSprites {
      */
     private static final Map<IBlockState, long[]> BY_STATE = new IdentityHashMap<>();
 
+    private static final long[] EMPTY_MASK = new long[0];
+    private static final long[] EMPTY_CHUNK_MASK = new long[0];
+
     private static boolean ready;
+    private static volatile int indexGeneration;
 
     /**
      * When the visible set was last gathered.
@@ -198,6 +202,7 @@ public final class AnimatedSprites {
         // tick that reindexes runs, and they only ever hold that lock, not
         // this method's.
         synchronized (BY_STATE) {
+            indexGeneration++;
             BY_STATE.clear();
         }
         synchronized (BY_ITEM_MODEL) {
@@ -271,6 +276,10 @@ public final class AnimatedSprites {
         }
         build.distinct++;
         long[] ofState = maskOf(state);
+        if (ofState.length == 0) {
+            return;
+        }
+        build.hasAny = true;
         // Bounded by both, not by the words field: a resource reload replaces
         // the atlas and the word count with it, and a chunk that began before
         // it would otherwise run off the end of one array or the other.
@@ -286,7 +295,7 @@ public final class AnimatedSprites {
         if (build == null || build.mask == null) {
             return;
         }
-        long[] mask = build.mask;
+        long[] mask = build.hasAny ? build.mask : EMPTY_CHUNK_MASK;
         build.mask = null;
         blocksRecorded.addAndGet(build.blocks);
         statesResolved.addAndGet(build.distinct);
@@ -316,6 +325,9 @@ public final class AnimatedSprites {
             RenderChunk chunk = chunks.get(i);
             long[] mask = chunk instanceof SpriteMarked
                     ? ((SpriteMarked) chunk).vulkanmodnext$animatedSprites() : null;
+            if (mask == EMPTY_CHUNK_MASK) {
+                continue;
+            }
             if (mask == null || mask.length != words) {
                 // Built before this was switched on, or built with the patch
                 // that records them switched off. Either way nothing is known
@@ -440,6 +452,7 @@ public final class AnimatedSprites {
      * animation.
      */
     private static long[] maskOf(IBlockState state) {
+        int generation = indexGeneration;
         long[] known;
         synchronized (BY_STATE) {
             known = BY_STATE.get(state);
@@ -464,8 +477,20 @@ public final class AnimatedSprites {
         } catch (Throwable t) {
             java.util.Arrays.fill(mask, -1L);
         }
+        boolean anySet = false;
+        for (long word : mask) {
+            if (word != 0L) {
+                anySet = true;
+                break;
+            }
+        }
+        if (!anySet) {
+            mask = EMPTY_MASK;
+        }
         synchronized (BY_STATE) {
-            BY_STATE.put(state, mask);
+            if (generation == indexGeneration) {
+                BY_STATE.put(state, mask);
+            }
         }
         return mask;
     }
@@ -527,6 +552,7 @@ public final class AnimatedSprites {
         /** Counted per thread and handed over once, at the end of the chunk. */
         long blocks;
         long distinct;
+        boolean hasAny;
 
         void reset() {
             if (seenCount != 0) {
@@ -535,6 +561,7 @@ public final class AnimatedSprites {
             }
             blocks = 0L;
             distinct = 0L;
+            hasAny = false;
         }
 
         /** How many distinct things it holds, for the test that proves it holds them. */

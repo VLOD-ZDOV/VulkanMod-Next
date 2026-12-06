@@ -53,10 +53,15 @@ public final class TerrainFrame {
     /** Four ints a chunk: slot, then the world position of its corner. */
     private static int[] slots = new int[4096 * 4];
     private static final float[] mvp = new float[16];
+    private static final float[] mv = new float[16];
+    private static final float[] proj = new float[16];
     private static Matrix4f frameProjection;
     private static final float[] sun = new float[3];
     private static final float[] fog = new float[7];
     private static final float[] cameraOffset = new float[3];
+    private static final net.minecraft.util.ResourceLocation CLOUD_SHEET =
+            new net.minecraft.util.ResourceLocation("textures/environment/clouds.png");
+    private static float lastCloudDrift;
     private static final int[] taken = new int[4];
     private static final int[] refused = new int[4];
     private static int sentAtlas = -1;
@@ -273,8 +278,14 @@ public final class TerrainFrame {
             sun[1] = (float) Math.cos(angle);
             sun[2] = 0.0f;
             context.setSunDirection(sun);
-            context.setRainStrength(mc.level.getRainLevel(mc.getFrameTime()));
+            float rain = mc.level.getRainLevel(mc.getFrameTime());
+            rain = rain < 0.0f ? 0.0f : (rain > 1.0f ? 1.0f : rain);
+            context.setRainStrength(rain <= 0.0f ? 0.0f : rain * biomeRainShare(mc));
+            context.setSeaLevel(mc.level.getSeaLevel());
+        } else {
+            context.setRainStrength(0.0f);
         }
+        captureClouds(mc, context);
 
         if (VulkanConfig.on("fog")) {
             FloatBuffer colour = scratch();
@@ -317,11 +328,80 @@ public final class TerrainFrame {
         cameraOffset[2] = -(into.get(8) * into.get(12) + into.get(9) * into.get(13)
                 + into.get(10) * into.get(14));
         context.updateCameraOffset(cameraOffset);
+        sendViewMatrices(context, matrices);
 
         // Once a frame, not once a layer: see DynamicLights.gatheredFrame. The
         // camera handed to the layer is the one the shader's positions are
         // relative to, so the sources are gathered against exactly that.
         DynamicLights.handOver(context, frames, viewX, viewY, viewZ);
+    }
+
+    private static void sendViewMatrices(VkContext context, MatrixStack matrices) {
+        if (matrices == null || frameProjection == null) {
+            return;
+        }
+        FloatBuffer into = scratch();
+        matrices.last().pose().store(into);
+        into.get(mv);
+        into.clear();
+        frameProjection.store(into);
+        into.get(proj);
+        into.clear();
+        context.updateViewMatrices(mv, proj);
+    }
+
+    private static float biomeRainShare(Minecraft mc) {
+        if (mc.player == null || mc.level == null) {
+            return 1.0f;
+        }
+        try {
+            return mc.level.getBiome(mc.player.blockPosition()).getPrecipitation()
+                    == net.minecraft.world.biome.Biome.RainType.RAIN ? 1.0f : 0.0f;
+        } catch (Throwable ignored) {
+            return 1.0f;
+        }
+    }
+
+    private static void captureClouds(Minecraft mc, VkContext context) {
+        int texture = 0;
+        float height = 128.0f;
+        float drift = 0.0f;
+        if (mc.level != null && mc.options != null
+                && mc.options.getCloudsType() != net.minecraft.client.settings.CloudOption.OFF) {
+            net.minecraft.client.renderer.texture.Texture sheet =
+                    mc.getTextureManager().getTexture(CLOUD_SHEET);
+            if (sheet != null) {
+                float cloudHeight = mc.level.effects().getCloudHeight();
+                if (!Float.isNaN(cloudHeight)) {
+                    texture = sheet.getId();
+                    height = cloudHeight;
+                    if (mc.levelRenderer instanceof WorldRendererAccess) {
+                        int ticks = ((WorldRendererAccess) mc.levelRenderer).vulkanmodnext$ticks();
+                        drift = (float) ((ticks + mc.getFrameTime()) * 0.03);
+                        if (drift < lastCloudDrift && lastCloudDrift - drift < 0.1f) {
+                            drift = lastCloudDrift;
+                        }
+                        lastCloudDrift = drift;
+                    }
+                }
+            }
+        }
+        context.updateClouds(texture, height, drift);
+    }
+
+    public static boolean sceneEffectsWillRun() {
+        Minecraft mc = Minecraft.getInstance();
+        VkContext context = VulkanStartup.context();
+        return mc != null && mc.level != null
+                && context != null && VulkanConfig.isTerrainEnabled()
+                && context.isSceneToneAvailable();
+    }
+
+    public static void onWorldUnload() {
+        VkContext context = VulkanStartup.context();
+        if (context != null) {
+            context.onWorldUnload();
+        }
     }
 
     /**
@@ -623,11 +703,12 @@ public final class TerrainFrame {
      * the two disagree everywhere and puts the glow out entirely. The tone is
      * of the finished picture, and by then the glow is part of it.
      */
-    public static void applySceneEffects() {
+    public static void applySceneEffects(MatrixStack matrices) {
         VkContext context = VulkanStartup.context();
         if (context == null || !VulkanConfig.isTerrainEnabled()) {
             return;
         }
+        sendViewMatrices(context, matrices);
         int frame = Minecraft.getInstance().getMainRenderTarget().getColorTextureId();
         if (frame <= 0) {
             return;

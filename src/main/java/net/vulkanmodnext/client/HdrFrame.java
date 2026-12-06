@@ -119,6 +119,27 @@ public final class HdrFrame {
                 || frame.framebufferTextureWidth <= 0 || frame.framebufferTextureHeight <= 0) {
             return;
         }
+        // When world render scaling is active, keep the native UI FBO at RGBA8;
+        // RenderScale upgrades its scaled world FBO via ensureTarget(worldFbo).
+        if (VulkanConfig.getRenderScale() < 100 && !mc.gameSettings.anaglyph) {
+            if (active && frame.framebufferTexture == knownTexture) {
+                convert(frame, RGBA8, UNSIGNED_BYTE);
+                remember(frame, false);
+                active = false;
+                System.setProperty("vulkanmodnext.hdrFrameActive", "false");
+                VulkanConfig.settingsMoved();
+            }
+            return;
+        }
+        ensureTarget(frame);
+    }
+
+    /** Ensures {@code frame} matches the requested HDR state when RenderScale owns the world FBO. */
+    static void ensureTarget(Framebuffer frame) {
+        if (frame == null || frame.framebufferTexture == 0
+                || frame.framebufferTextureWidth <= 0 || frame.framebufferTextureHeight <= 0) {
+            return;
+        }
         boolean want = VulkanConfig.isHdrFrame() && !refused && resolveWillRun();
         if (!want && !active) {
             // Nothing asked for and nothing of ours to undo: the frame is the
@@ -235,7 +256,14 @@ public final class HdrFrame {
         @SubscribeEvent
         public void onRenderTick(TickEvent.RenderTickEvent event) {
             if (event.phase == TickEvent.Phase.START) {
+                Minecraft mc = Minecraft.getMinecraft();
+                GlMatrixMirror.setTracking(
+                        VulkanConfig.isVulkanEntities() && TerrainHooks.isVulkanReady());
+                GlFlatAtlas.sync(mc);
                 ensure();
+                if (VulkanConfig.getRenderScale() >= 100) {
+                    RenderScale.destroy();
+                }
             }
         }
     }

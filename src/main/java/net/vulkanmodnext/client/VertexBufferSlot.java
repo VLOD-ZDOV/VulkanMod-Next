@@ -21,4 +21,10 @@ public interface VertexBufferSlot {
      * take a slot each for the same buffer and leak one of them.
      */
     int vulkanmodnext$slotOrAssign();
+
+    /** Records whether this buffer holds the translucent block layer. */
+    void vulkanmodnext$setGlTranslucent(boolean translucent);
+
+    /** Returns the sorted facing-group metadata for OpenGL draws, or {@code null}. */
+    GlFacingGroups.ChunkGroups vulkanmodnext$glGroups();
 }

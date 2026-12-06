@@ -578,6 +578,7 @@ public final class Diagnostics {
         public void onWorldUnload(WorldEvent.Unload event) {
             if (event.getWorld().isClientSide()) {
                 flushNow("world unloaded");
+                TerrainFrame.onWorldUnload();
             }
         }
     }

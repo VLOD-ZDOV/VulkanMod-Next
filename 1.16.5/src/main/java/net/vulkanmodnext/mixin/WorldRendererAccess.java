@@ -21,6 +21,9 @@ public interface WorldRendererAccess {
     @Accessor("renderChunks")
     ObjectList<?> vulkanmodnext$visibleChunks();
 
+    @Accessor("ticks")
+    int vulkanmodnext$ticks();
+
     /**
      * The game's rain and snow, called early from the translucent layer; see
      * client/WeatherHooks for why the game's own call comes too late.
