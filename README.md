@@ -11,15 +11,15 @@
 </p>
 
 <p align="center">
-  <b>1.12.2</b> is the build that works, and the one to install. Still being worked on.<br>
-  <b>1.16.5</b> lives in <code>1.16.5/</code> and is in alpha: most of the 1.12.2 build is there, ray tracing cannot be.
+  <b>1.12.2</b> is the main release with all Vulkan effects and ray-traced shadows.<br>
+  <b>1.16.5</b> lives in <code>1.16.5/</code> with terrain, water, entities, particles, presets, and post-processing (ray tracing is not possible on this version).
 </p>
 
 <p align="center">
   <a href="https://www.curseforge.com/minecraft/mc-mods/vulkanmod-next"><img src="https://cf.way2muchnoise.eu/full_1624664_downloads.svg?badge_style=flat" alt="CurseForge"></a>
   <a href="https://github.com/VLOD-ZDOV/VulkanMod-Next/releases"><img src="https://img.shields.io/github/downloads/VLOD-ZDOV/VulkanMod-Next/total?style=flat&logo=github&label=GitHub" alt="GitHub downloads"></a>
   <img src="https://img.shields.io/badge/Minecraft-1.12.2-brightgreen?style=flat" alt="Minecraft 1.12.2">
-  <img src="https://img.shields.io/badge/Minecraft-1.16.5%20(alpha)-yellow?style=flat" alt="Minecraft 1.16.5, alpha">
+  <img src="https://img.shields.io/badge/Minecraft-1.16.5-brightgreen?style=flat" alt="Minecraft 1.16.5">
   <img src="https://img.shields.io/badge/licence-LGPL--3.0-blue?style=flat" alt="LGPL-3.0">
 </p>
 
@@ -83,18 +83,20 @@ recompile. → [the full list](ADVANCED.md#what-it-draws-in-full)
 mob that is on fire. No chunk is rebuilt for it.
 
 **The settings 1.12.2 never gave you.** Entity draw distance, animated-texture control, a
-background framerate cap, render distance to 64 chunks, hold-to-zoom.
+background framerate cap, render distance to 64 chunks, hold-to-zoom, world render scale
+(50-100%), smart leaves, particle frustum culling and cap, sign text distance, and
+OpenGL facing-group culling when running without Vulkan.
 → [all of them](ADVANCED.md#settings-that-are-not-effects)
 
 **It steps aside rather than fighting.** Another renderer in the folder, a driver without an
-extension, a model built some way this mod does not understand — each one is a fallback, not
+extension, a model built some way this mod does not understand: each one is a fallback, not
 a crash. → [when a pack fights back](ADVANCED.md#when-a-pack-fights-back)
 
 Open the menu at **Options → Video Settings → VulkanModNext Settings…**, or press **F6**.
 Every row states what it costs on your processor, your graphics card and in video memory
 separately, because which of the three you are short of decides whether a setting helps you
-at all. Five presets do the choosing if you would rather not: **Stable**, **Beautiful**,
-**Balanced**, **Performance**, **Potato**.
+at all. Eight presets do the choosing if you would rather not: **Stable**, **Beautiful**,
+**Golden Hour**, **Cold Front**, **Soft Film**, **Balanced**, **Performance**, and **Potato**.
 
 ---
 
@@ -224,7 +226,7 @@ Going further is optional: turn on **Ultra Logging** and send
 | [ROADMAP.md](ROADMAP.md) | what is [done](ROADMAP.md#done), [planned](ROADMAP.md#planned) and [not planned](ROADMAP.md#not-planned) |
 | [CHANGELOG.md](CHANGELOG.md) | every release, in detail |
 | [ADVANCED.md](ADVANCED.md) | the full feature list, the JVM switches, building, diagnostics |
-| [1.16.5/](1.16.5) | the port to 1.16.5 — alpha, see below |
+| [1.16.5/](1.16.5) | the 1.16.5 build |
 | [Issues](https://github.com/VLOD-ZDOV/VulkanMod-Next/issues) | bugs and requests |
 
 ---
@@ -232,21 +234,19 @@ Going further is optional: turn on **Ultra Logging** and send
 ## The 1.16.5 build
 
 In this repository under `1.16.5/`, and attached to the
-[releases](https://github.com/VLOD-ZDOV/VulkanMod-Next/releases) from 0.10.0-alpha.7 as
-`vulkanmodnext-1.16.5-<version>.jar`. It needs Forge 36 and nothing else — no MixinBooter, and
+[releases](https://github.com/VLOD-ZDOV/VulkanMod-Next/releases) as
+`vulkanmodnext-1.16.5-<version>.jar`. It needs Forge 36 and nothing else: no MixinBooter, and
 the Vulkan bindings the game does not ship are inside the jar.
 
-It is an alpha, and a younger one than the 1.12.2 build. What it does:
+What it includes:
 
 - the terrain, water, creatures, particles, rain and snow are drawn by Vulkan, on by default;
-- the effects and presets of the 1.12.2 build, with the same names and the same values;
-- the 1.12.2 build's settings for the game itself — fog, time and weather, zoom, frame graph,
-  render distance past 32, chunk build threads — and the CPU savings that apply to this
+- HDR framing, material tags, dynamic lights, all eight presets, low-end optimization controls
+  (render scale, smart leaves, particle cap, sign distance), seven menu languages, and automatic
+  mixin quarantine;
+- the 1.12.2 build's settings for the game itself (fog, time and weather, zoom, frame graph,
+  render distance past 32, chunk build threads) and the CPU savings that apply to this
   version's engine.
-
-The settings screen says, setting by setting, which ones act on this version. 85 of the
-1.12.2 build's 106 do; each was shown working by turning it to both ends on the same route and
-comparing the two frames, and the ones that could not be shown that way are greyed and say so.
 
 What it cannot do: **ray tracing**, nor the settings built on it. The Vulkan bindings this
 version of the game ships are older than ray tracing in Vulkan, and they are the ones the game

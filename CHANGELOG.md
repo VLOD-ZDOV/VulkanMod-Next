@@ -1,9 +1,37 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.0]
+
+### Both 1.12.2 and 1.16.5
+
+- **Low-end and OpenGL fallback optimizations:** added Render Scale (50-100%) with bilinear
+  world upscaling while keeping UI crisp, Smart Leaves face culling on Fancy graphics,
+  particle frustum culling and configurable active particle cap, sign text distance capping,
+  OpenGL flat block colours (`GlFlatAtlas`), zero-overhead inactive Vulkan mirrors, and (on
+  1.12.2) OpenGL facing-group culling (`GlFacingGroups`).
+- **Visual and lighting fixes:** split creature rendering ahead of translucent water/glass so
+  refraction and post-pass occlusion see submerged entities and opaque skins instead of grass
+  or leaves behind them; fixed F5 underwater player and squid visibility near the surface;
+  stabilized corner contact and sun shadows against jitter; fixed oblique `CUTOUT_MIPPED` grass
+  edges darkening from mipmap alpha bleed; strengthened cool/warm colour grading and wired
+  `sunWarmth` plus `geometryBudgetMiB` resets into presets (`Cold Front`, `Golden Hour`,
+  `Soft Film`).
+- **VRAM budget and stability:** enforced hard caps when an explicit `geometryBudget` is set,
+  added OOM handling and bounds checks for the material buffer, added host-memory fallback in
+  `findMemoryType` when no `DEVICE_LOCAL` heap is available, and guarded `interopSemaphores=false`
+  when creating and importing semaphores.
+
+### 1.12.2
+
+- **First-person self-shadow in ray tracing:** captures the local player model invisibly into
+  the acceleration structure when ray-traced shadows or traced lights are active.
+- **The seven menu translations are complete again**, with the newest settings,
+  presets and the Class Patches screen.
 
 ### 1.16.5
 
+- **Renderer and shader parity brought up to 1.12.2**, including HDR framing, dynamic lights,
+  block light sources, and translucent/creature pass parity.
 - **Fixed: the world could vanish where no grass, torches, rails or other cut-out
   blocks were in view**, such as a bare cave. The frame was only finished on that
   layer, so without it the terrain never reached the screen.
@@ -17,14 +45,7 @@
 - **Fixed:** tripwire invisible with the default settings; no fog under water or
   in lava; water and glass layered in the wrong order; the old textures kept
   after switching resource packs; 87 setting descriptions cut off mid-sentence.
-- **The renderer and its shaders brought up to the 1.12.2 build's**, which the
-  copy had fallen behind.
 - **The menu can be translated**, and is, into the same seven languages as 1.12.2.
-
-### 1.12.2
-
-- **The seven menu translations are complete again**, with the newest settings,
-  presets and the Class Patches screen.
 
 
 ## [0.10.0-alpha.8]
