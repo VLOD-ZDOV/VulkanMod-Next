@@ -1,3 +1,13 @@
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'org.ow2.asm:asm:9.6'
+        classpath 'org.ow2.asm:asm-commons:9.6'
+    }
+}
+
 plugins {
     id 'eclipse'
     id 'idea'
@@ -230,6 +240,70 @@ tasks.named('jar', Jar).configure {
         ])
     }
     finalizedBy 'reobfJar'
+}
+
+// Forge 1.16.5 ModLauncher delegates org.lwjgl.* exclusively to the parent
+// classloader, hiding bundled lwjgl-vulkan classes inside mod jars. Remapping
+// them under the mod namespace lets standard launchers load Vulkan bindings.
+tasks.matching { it.name == 'reobfJar' }.configureEach {
+    doLast {
+        File jarFile = tasks.named('jar', Jar).get().archiveFile.get().asFile
+        File tmpJar = new File(jarFile.parentFile, jarFile.name + '.reloc.tmp')
+        String fromPrefix = 'org/lwjgl/vulkan/'
+        String toPrefix = 'net/vulkanmodnext/shaded/lwjgl/vulkan/'
+        def remapper = new org.objectweb.asm.commons.Remapper() {
+            @Override
+            String map(String internalName) {
+                if (internalName != null && internalName.startsWith(fromPrefix)) {
+                    return toPrefix + internalName.substring(fromPrefix.length())
+                }
+                return internalName
+            }
+        }
+        java.util.Set<String> seen = new java.util.HashSet<>()
+        new java.util.zip.ZipFile(jarFile).withCloseable { zipIn ->
+            new java.util.zip.ZipOutputStream(new java.io.BufferedOutputStream(
+                    new java.io.FileOutputStream(tmpJar))).withCloseable { zipOut ->
+                def entries = zipIn.entries()
+                byte[] buf = new byte[8192]
+                while (entries.hasMoreElements()) {
+                    java.util.zip.ZipEntry entry = entries.nextElement()
+                    String name = entry.name
+                    if (name == 'META-INF/versions/9/module-info.class') {
+                        continue
+                    }
+                    String outName = name.startsWith(fromPrefix)
+                            ? toPrefix + name.substring(fromPrefix.length())
+                            : name
+                    if (!seen.add(outName)) {
+                        continue
+                    }
+                    zipOut.putNextEntry(new java.util.zip.ZipEntry(outName))
+                    if (!entry.isDirectory()) {
+                        zipIn.getInputStream(entry).withCloseable { is ->
+                            if (name.endsWith('.class')) {
+                                byte[] bytes = is.bytes
+                                def reader = new org.objectweb.asm.ClassReader(bytes)
+                                def writer = new org.objectweb.asm.ClassWriter(0)
+                                reader.accept(new org.objectweb.asm.commons.ClassRemapper(writer, remapper), 0)
+                                zipOut.write(writer.toByteArray())
+                            } else {
+                                int n
+                                while ((n = is.read(buf)) > 0) {
+                                    zipOut.write(buf, 0, n)
+                                }
+                            }
+                        }
+                    }
+                    zipOut.closeEntry()
+                }
+            }
+        }
+        java.nio.file.Files.move(
+                tmpJar.toPath(),
+                jarFile.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
 }
 
 tasks.withType(JavaCompile).configureEach {

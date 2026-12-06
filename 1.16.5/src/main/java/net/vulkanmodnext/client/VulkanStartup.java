@@ -43,8 +43,9 @@ public final class VulkanStartup {
             return;
         }
         attempted = true;
-        VkContext starting = new VkContext();
+        VkContext starting;
         try {
+            starting = new VkContext();
             starting.init();
         } catch (Throwable failed) {
             VulkanModNext.LOGGER.warn("Vulkan did not start, the game will render as usual: {}",
