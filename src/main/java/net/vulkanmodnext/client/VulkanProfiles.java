@@ -141,6 +141,7 @@ public final class VulkanProfiles {
             close(in);
         }
 
+        boolean wasSmartLeaves = VulkanConfig.isSmartLeaves();
         int restored = VulkanConfig.restoreFrom(values);
         if (restored == 0) {
             // A profile saved before this format existed. Those hold ten mod
@@ -186,7 +187,8 @@ public final class VulkanProfiles {
         if (mc.renderGlobal != null
                 && (mc.gameSettings.renderDistanceChunks != wasDistance
                     || mc.gameSettings.fancyGraphics != wasFancy
-                    || mc.gameSettings.ambientOcclusion != wasAo)) {
+                    || mc.gameSettings.ambientOcclusion != wasAo
+                    || VulkanConfig.isSmartLeaves() != wasSmartLeaves)) {
             mc.renderGlobal.loadRenderers();
         }
         return true;

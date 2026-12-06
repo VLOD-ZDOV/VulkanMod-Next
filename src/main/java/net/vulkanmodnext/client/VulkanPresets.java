@@ -56,7 +56,7 @@ public final class VulkanPresets {
          * the same pool the game's heap comes out of, and a quarter of it is a
          * quarter of what the machine has to run everything else in.
          */
-        int geometryBudgetMiB = -1;
+        int geometryBudgetMiB = 0;
 
         int particles;
         boolean fancy;
@@ -115,6 +115,7 @@ public final class VulkanPresets {
         boolean dynamicLights;
         int sceneTone;
         int sceneWarmth = VulkanConfig.DEF_SCENE_WARMTH;
+        int sunWarmth = VulkanConfig.DEF_SUN_WARMTH;
         int celestialGlint;
         int iceShine;
         int waterCaustics;
@@ -157,7 +158,12 @@ public final class VulkanPresets {
         // Written by every preset as off while it is experimental, which is
         // still owning it: a preset that leaves a setting alone is a setting
         // nobody can get back to a known state.
-        boolean smartAnimations;
+        boolean smartAnimations = VulkanConfig.DEF_SMART_ANIMATIONS;
+        int renderScale = VulkanConfig.DEF_RENDER_SCALE;
+        boolean smartLeaves = VulkanConfig.DEF_SMART_LEAVES;
+        boolean particleFrustumCull = VulkanConfig.DEF_PARTICLE_FRUSTUM_CULL;
+        int maxParticles = VulkanConfig.DEF_MAX_PARTICLES;
+        int signTextDistance = VulkanConfig.DEF_SIGN_TEXT_DISTANCE;
     }
 
     /**
@@ -309,28 +315,29 @@ public final class VulkanPresets {
         look.waterReflection = 70;
         look.waterWaves = 45;
         look.foliageSway = 38;
-        look.bloom = 60;
+        look.bloom = 65;
         look.shaderAmbientOcclusion = 45;
         look.sceneTone = 55;
-        look.sceneWarmth = 80;
-        look.exposure = 55;
+        look.sceneWarmth = 90;
+        look.sunWarmth = 85;
+        look.exposure = 54;
         look.waterRefraction = 45;
         look.celestialGlint = 70;
         look.iceShine = 40;
         look.waterCaustics = 55;
         look.wetSurfaces = 0;
-        look.sunHaze = 85;
+        look.sunHaze = 90;
         look.cloudTint = 85;
         look.skyGradient = 45;
         look.sceneOcclusion = true;
         // The one this look is built around, and the reason it is worth having
         // as a look at all: a crown with the sun behind it stops being a dark
         // cut-out and starts being made of leaves.
-        look.leafGlow = 80;
+        look.leafGlow = 85;
         look.contactShadows = 70;
         look.creatureLight = 55;
         look.cloudShadows = 50;
-        look.godRays = 70;
+        look.godRays = 75;
         apply(mc, look);
     }
 
@@ -352,23 +359,24 @@ public final class VulkanPresets {
         look.bloom = 25;
         look.shaderAmbientOcclusion = 80;
         look.aoRadius = 3;
-        look.sceneTone = 40;
-        look.sceneWarmth = 25;
-        look.exposure = 48;
+        look.sceneTone = 48;
+        look.sceneWarmth = 4;
+        look.sunWarmth = 15;
+        look.exposure = 46;
         look.waterRefraction = 50;
         look.celestialGlint = 35;
-        look.iceShine = 85;
+        look.iceShine = 90;
         look.waterCaustics = 40;
-        look.wetSurfaces = 80;
-        look.sunHaze = 15;
-        look.cloudTint = 40;
-        look.skyGradient = 75;
+        look.wetSurfaces = 85;
+        look.sunHaze = 0;
+        look.cloudTint = 25;
+        look.skyGradient = 90;
         look.sceneOcclusion = true;
-        look.leafGlow = 25;
+        look.leafGlow = 10;
         look.contactShadows = 75;
         look.creatureLight = 45;
         look.cloudShadows = 60;
-        look.godRays = 15;
+        look.godRays = 10;
         apply(mc, look);
     }
 
@@ -389,13 +397,13 @@ public final class VulkanPresets {
         look.waterReflection = 65;
         look.waterWaves = 40;
         look.foliageSway = 34;
-        look.bloom = 75;
+        look.bloom = 80;
         look.shaderAmbientOcclusion = 50;
-        look.sceneTone = 70;
-        look.sceneWarmth = 60;
+        look.sceneTone = 32;
+        look.sceneWarmth = 66;
         // Below the middle on purpose. See the note above: this is the one
         // number that decides whether the bloom reads as light or as haze.
-        look.exposure = 45;
+        look.exposure = 47;
         look.waterRefraction = 40;
         look.celestialGlint = 45;
         look.iceShine = 45;
@@ -475,6 +483,9 @@ public final class VulkanPresets {
         look.renderDistanceCap = 16;
         look.fpsLimit = 260;
         look.vsync = false;
+        look.smartLeaves = true;
+        look.maxParticles = 1000;
+        look.signTextDistance = 24;
         apply(mc, look);
     }
 
@@ -539,6 +550,10 @@ public final class VulkanPresets {
         look.renderDistanceCap = 8;
         look.fpsLimit = 60;
         look.vsync = true;
+        look.renderScale = 75;
+        look.smartLeaves = true;
+        look.maxParticles = 400;
+        look.signTextDistance = 16;
         apply(mc, look);
     }
 
@@ -591,6 +606,7 @@ public final class VulkanPresets {
         VulkanConfig.setDynamicLights(look.dynamicLights);
         VulkanConfig.setSceneTone(look.sceneTone);
         VulkanConfig.setSceneWarmth(look.sceneWarmth);
+        VulkanConfig.setSunWarmth(look.sunWarmth);
         VulkanConfig.setCelestialGlint(look.celestialGlint);
         VulkanConfig.setIceShine(look.iceShine);
         VulkanConfig.setWaterCaustics(look.waterCaustics);
@@ -614,6 +630,12 @@ public final class VulkanPresets {
         VulkanConfig.setFogDistance(look.fogDistance);
         VulkanConfig.setFogEnabled(look.fog);
         VulkanConfig.setSmartAnimations(look.smartAnimations);
+        boolean wasSmartLeaves = VulkanConfig.isSmartLeaves();
+        VulkanConfig.setRenderScale(look.renderScale);
+        VulkanConfig.setSmartLeaves(look.smartLeaves);
+        VulkanConfig.setParticleFrustumCull(look.particleFrustumCull);
+        VulkanConfig.setMaxParticles(look.maxParticles);
+        VulkanConfig.setSignTextDistance(look.signTextDistance);
         if (look.geometryBudgetMiB >= 0) {
             VulkanConfig.setGeometryBudgetMiB(look.geometryBudgetMiB);
         }
@@ -661,7 +683,8 @@ public final class VulkanPresets {
                 && (settings.fancyGraphics != wasFancy
                     || settings.ambientOcclusion != wasAo
                     || settings.renderDistanceChunks != wasDistance
-                    || settings.mipmapLevels != wasMipmap)) {
+                    || settings.mipmapLevels != wasMipmap
+                    || VulkanConfig.isSmartLeaves() != wasSmartLeaves)) {
             mc.renderGlobal.loadRenderers();
         }
     }

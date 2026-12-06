@@ -88,6 +88,7 @@ public final class Presets {
                                              boolean flat, int framesInFlight) {
         Map<String, Integer> look = new LinkedHashMap<>();
         look.put("terrainEnabled", 1);
+        look.put("vulkanTranslucent", 1);
         look.put("depthBlitEnabled", 1);
         look.put("cullingEnabled", 1);
         look.put("geometryBudgetMiB", 0);
@@ -112,6 +113,7 @@ public final class Presets {
         look.put("heightFogDepth", fallback("heightFogDepth"));
         look.put("aoRadius", fallback("aoRadius"));
         look.put("sceneWarmth", fallback("sceneWarmth"));
+        look.put("sunWarmth", fallback("sunWarmth"));
         look.put("exposure", 50);
         look.put("sceneGamma", 50);
         look.put("materialTags", 0);
@@ -122,7 +124,12 @@ public final class Presets {
         look.put("roundMoon", 0);
         look.put("fogDistance", fallback("fogDistance"));
         look.put("fog", 1);
-        look.put("smartAnimations", 0);
+        look.put("smartAnimations", fallback("smartAnimations"));
+        look.put("renderScale", 100);
+        look.put("smartLeaves", 0);
+        look.put("particleFrustumCull", 1);
+        look.put("maxParticles", 0);
+        look.put("signTextDistance", 32);
         return look;
     }
 
@@ -166,11 +173,11 @@ public final class Presets {
     private static void goldenHour() {
         Map<String, Integer> look = showcase();
         put(look, "directionalLightStrength", 70, "heightFog", 35, "waterReflection", 70,
-                "waterWaves", 45, "foliageSway", 38, "bloom", 60, "ambientOcclusion", 45,
-                "sceneTone", 55, "sceneWarmth", 80, "exposure", 55, "waterRefraction", 45,
+                "waterWaves", 45, "foliageSway", 38, "bloom", 65, "ambientOcclusion", 45,
+                "sceneTone", 55, "sceneWarmth", 90, "sunWarmth", 85, "exposure", 54, "waterRefraction", 45,
                 "celestialGlint", 70, "iceShine", 40, "waterCaustics", 55, "wetSurfaces", 0,
-                "sunHaze", 85, "cloudTint", 85, "skyGradient", 45, "leafGlow", 80,
-                "contactShadows", 70, "creatureLight", 55, "cloudShadows", 50, "godRays", 70);
+                "sunHaze", 90, "cloudTint", 85, "skyGradient", 45, "leafGlow", 85,
+                "contactShadows", 70, "creatureLight", 55, "cloudShadows", 50, "godRays", 75);
         apply(look, showcaseVanilla());
     }
 
@@ -178,19 +185,19 @@ public final class Presets {
         Map<String, Integer> look = showcase();
         put(look, "directionalLightStrength", 55, "heightFog", 30, "waterReflection", 75,
                 "waterWaves", 55, "foliageSway", 30, "bloom", 25, "ambientOcclusion", 80,
-                "aoRadius", 3, "sceneTone", 40, "sceneWarmth", 25, "exposure", 48,
-                "waterRefraction", 50, "celestialGlint", 35, "iceShine", 85, "waterCaustics", 40,
-                "wetSurfaces", 80, "sunHaze", 15, "cloudTint", 40, "skyGradient", 75,
-                "leafGlow", 25, "contactShadows", 75, "creatureLight", 45, "cloudShadows", 60,
-                "godRays", 15);
+                "aoRadius", 3, "sceneTone", 48, "sceneWarmth", 4, "sunWarmth", 15, "exposure", 46,
+                "waterRefraction", 50, "celestialGlint", 35, "iceShine", 90, "waterCaustics", 40,
+                "wetSurfaces", 85, "sunHaze", 0, "cloudTint", 25, "skyGradient", 90,
+                "leafGlow", 10, "contactShadows", 75, "creatureLight", 45, "cloudShadows", 60,
+                "godRays", 10);
         apply(look, showcaseVanilla());
     }
 
     private static void softFilm() {
         Map<String, Integer> look = showcase();
         put(look, "directionalLightStrength", 55, "heightFog", 45, "heightFogDepth", 34,
-                "waterReflection", 65, "waterWaves", 40, "foliageSway", 34, "bloom", 75,
-                "ambientOcclusion", 50, "sceneTone", 70, "sceneWarmth", 60, "exposure", 45,
+                "waterReflection", 65, "waterWaves", 40, "foliageSway", 34, "bloom", 80,
+                "ambientOcclusion", 50, "sceneTone", 32, "sceneWarmth", 66, "exposure", 47,
                 "waterRefraction", 40, "celestialGlint", 45, "iceShine", 45, "waterCaustics", 45,
                 "wetSurfaces", 40, "sunHaze", 45, "cloudTint", 60, "skyGradient", 50,
                 "leafGlow", 60, "contactShadows", 45, "creatureLight", 60, "cloudShadows", 40,
@@ -216,6 +223,9 @@ public final class Presets {
     private static void performance() {
         Map<String, Integer> look = base(64, 32, 5, false, false, 2);
         look.put("vulkanEntities", 0);
+        look.put("smartLeaves", 1);
+        look.put("maxParticles", 1000);
+        look.put("signTextDistance", 24);
         Vanilla v = new Vanilla();
         v.particles = ParticleStatus.MINIMAL;
         v.graphics = GraphicsFanciness.FAST;
@@ -233,6 +243,10 @@ public final class Presets {
         look.put("vulkanEntities", 0);
         look.put("geometryBudgetMiB", 256);
         look.put("chunkBuildThreads", Math.max(1, coresForChunkBuilding() - 1));
+        look.put("renderScale", 75);
+        look.put("smartLeaves", 1);
+        look.put("maxParticles", 400);
+        look.put("signTextDistance", 16);
         Vanilla v = new Vanilla();
         v.particles = ParticleStatus.MINIMAL;
         v.graphics = GraphicsFanciness.FAST;
