@@ -260,6 +260,7 @@ tasks.register('compileShaders') {
         // what the vertex inputs *are* and a pipeline must be handed the build
         // that matches the buffer it will read.
         def compactVariants = ['terrain.vert']
+        def creatureVariants = ['sprite.frag']
         def build = { File source, File spv, String define, boolean rayQuery ->
             def input = source
             if (define != null) {
@@ -327,6 +328,9 @@ tasks.register('compileShaders') {
             }
             if (compactVariants.contains(source.name)) {
                 variant(source, '_compact', 'COMPACT_VERTEX', false)
+            }
+            if (creatureVariants.contains(source.name)) {
+                variant(source, '_creature', 'CREATURE_PASS', false)
             }
         }
     }
@@ -660,6 +664,11 @@ tasks.matching { it.name in ['runClient', 'runObfClient'] }.configureEach {
     // layout: one geometry buffer cannot hold two orders at once.
     if (project.hasProperty('groupFacings')) {
         jvmArgs '-Dvulkanmodnext.groupFacings=' + project.property('groupFacings')
+    }
+    ['renderScale', 'smartLeaves', 'particleFrustumCull', 'maxParticles', 'signTextDistance'].each { name ->
+        if (project.hasProperty(name)) {
+            jvmArgs '-Dvulkanmodnext.' + name + '=' + project.property(name)
+        }
     }
     // -PfailGrowth pretends the card is out of memory the next time the chunk
     // geometry buffer tries to grow. A failure path that has never run is a

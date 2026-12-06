@@ -105,7 +105,7 @@ layout(set = 0, binding = 3, std140) uniform Frame {
 } frame;
 
 layout(push_constant) uniform Draw {
-    vec4 params; // x = alpha cutoff
+    vec4 params; // x = alpha cutoff, y = 1 to sample LOD 0 (CUTOUT, unmipped)
 } draw;
 
 layout(location = 0) in vec4 vColor;
@@ -404,7 +404,7 @@ float celestialGlint(vec3 n, float sharpness, vec3 toLight, float up) {
     if (up <= 0.0) {
         return 0.0;
     }
-    vec3 sum = normalize(-vRelative) + toLight;
+    vec3 sum = normalize(frame.eye.xyz - vRelative) + toLight;
     // Guarded, and not because it was ever seen to fail. The two are unit
     // vectors, so their sum is zero exactly when they oppose — which happens
     // on one point of the screen, the one directly away from the sun, and over
@@ -503,7 +503,8 @@ layout(constant_id = 1) const bool BLEND = false;
 // them stay perfectly clear.
 float fogFactor(int mode) {
     if (mode == 1) {
-        return (frame.fogParams.y - vDistance) / (frame.fogParams.y - frame.fogParams.x);
+        float span = frame.fogParams.y - frame.fogParams.x;
+        return abs(span) > 1.0e-5 ? (frame.fogParams.y - vDistance) / span : 0.0;
     }
     if (mode == 2) {
         return exp(-frame.fogParams.z * vDistance);
@@ -745,7 +746,7 @@ vec3 leafTransmission(vec3 albedo, float skyLight) {
     // The eye looks back along the light that went through: the sun's own
     // direction of travel is away from the sun, and this is brightest when the
     // two line up.
-    vec3 toEye = normalize(-vRelative);
+    vec3 toEye = normalize(frame.eye.xyz - vRelative);
     float through = max(0.0, dot(toEye, -frame.sun.xyz));
     if (through <= 0.0) {
         return vec3(0.0);
@@ -797,7 +798,7 @@ float sunShadow(vec3 normal) {
     // and growing with distance instead, where the precision it guards is
     // actually lost. Plants keep the old lift: they sway, the structure holds
     // them still, and a smaller lift starts the ray behind their own copy.
-    float lift = 0.01 + 0.0005 * vDistance + 0.06 * (1.0 - facing);
+    float lift = 0.015 + 0.0005 * vDistance + 0.075 * (1.0 - facing);
     if (isFoliage(vMaterial & MATERIAL_MASK)) {
         lift = max(lift, 0.02 + 0.14 * (1.0 - facing));
     }
@@ -830,7 +831,7 @@ float sunShadow(vec3 normal) {
             direction = normalize(direction + normal * (0.01 - below));
         }
     }
-    return rayBlocked(from, direction, 0.01, reach) ? frame.sun.w * fade : 0.0;
+    return rayBlocked(from, direction, 0.015, reach) ? frame.sun.w * fade : 0.0;
 #else
     return 0.0;
 #endif
@@ -883,7 +884,7 @@ float lightBlocked(vec3 normal, vec3 toSource, float distance) {
         target += (cos(angle) * tangent + sin(angle) * bitangent) * offset;
     }
     float travel = length(target);
-    direction = target / travel;
+    direction = target / max(travel, 0.0001);
     // Off the surface along the light, and along the face as well where the
     // face is turned towards it.
     //
@@ -924,7 +925,9 @@ float lightBlocked(vec3 normal, vec3 toSource, float distance) {
  * rather than trusted.
  */
 vec3 faceNormal() {
-    vec3 n = normalize(cross(dFdx(vRelative), dFdy(vRelative)));
+    vec3 cr = cross(dFdx(vRelative), dFdy(vRelative));
+    float crLen2 = dot(cr, cr);
+    vec3 n = crLen2 > 1.0e-12 ? cr * inversesqrt(crLen2) : vec3(0.0, 1.0, 0.0);
     // Not turned towards the eye here. That is done at the end of this
     // function, after the snapping, and the difference is the whole point:
     // before the snap it is a dot product of two noisy vectors and comes out
@@ -1063,35 +1066,13 @@ float directionalTerm(vec3 normal, vec3 toSource, float distance, float backFace
  * torch beside it lights it, and none of that depends on which of the two
  * crossed quads you are looking at.
  */
-vec3 foliageNormal(vec3 geometric) {
-    // The quad's own direction, put back on the diagonal it is really built on.
-    //
-    // faceNormal snaps a measured direction to an axis when it is clearly along
-    // one, and deliberately does not when it is not — a crossed quad sits at
-    // forty-five degrees and its largest component is 0.71, so no axis is near
-    // it. That leaves foliage as the one surface in the world shaded from the
-    // raw cross product of two screen derivatives, and a third of what is mixed
-    // in here is that raw vector. Two derivatives determine a plane badly
-    // wherever the plane is seen edge-on, and worse still across the line where
-    // the two quads of a cross meet on screen, where a block of four pixels
-    // straddles both of them and the difference is taken over two planes at
-    // once. What comes back moves with the camera, so grass dimmed and lifted
-    // slightly as you turned or walked — the same class of fault the axis snap
-    // was written for, in the one case it was written to skip.
-    //
-    // A cross has four possible directions and they are known in advance, so
-    // the same argument applies: the measurement does not have to be believed
-    // to any precision, only enough to say which of four it is, and that
-    // survives noise that would ruin the direction itself. The quads are
-    // vertical, so the answer has no height in it.
-    vec2 sideways = geometric.xz;
-    vec3 stable = dot(sideways, sideways) < 1.0e-6
-            ? vec3(0.0, geometric.y < 0.0 ? -1.0 : 1.0, 0.0)
-            : vec3(sign(sideways.x), 0.0, sign(sideways.y)) * 0.7071068;
-    vec3 bent = mix(stable, vec3(0.0, 1.0, 0.0), FOLIAGE_UPRIGHT);
-    // Bending past a quad facing straight down could cancel to nothing at some
-    // other value of the constant; normalising that is a NaN across the whole
-    // surface rather than a wrong shade on one of them.
+vec3 foliageNormal(vec3 geometric, uint material) {
+    if (material != MATERIAL_LEAVES) {
+        // Crossed plants and non-cube foliage are lit as an upright volume;
+        // keeping the normal upright avoids brightness flipping when walked around.
+        return vec3(0.0, 1.0, 0.0);
+    }
+    vec3 bent = mix(geometric, vec3(0.0, 1.0, 0.0), 0.45);
     return length(bent) < 0.001 ? vec3(0.0, 1.0, 0.0) : normalize(bent);
 }
 
@@ -1342,7 +1323,7 @@ vec3 skyAlong(vec3 dir, vec3 horizon) {
 }
 
 float fresnel(vec3 normal) {
-    float facing = clamp(dot(normal, normalize(-vRelative)), 0.0, 1.0);
+    float facing = clamp(dot(normal, normalize(frame.eye.xyz - vRelative)), 0.0, 1.0);
     float f = 1.0 - facing;
     float f2 = f * f;
     return f2 * f2 * f;
@@ -1440,7 +1421,14 @@ float heightFogAmount() {
 }
 
 void main() {
-    vec4 tex = texture(atlas, vUV);
+    // Vanilla disables mipmapping on CUTOUT; mip >= 1 in 1.12.2 darkens tall grass blades.
+    vec4 tex = (ALPHA_TEST && draw.params.y > 0.5)
+            ? textureLod(atlas, vUV, 0.0)
+            : texture(atlas, vUV);
+    // Avoid black mipmap bleeding along CUTOUT_MIPPED alpha edges (grass side overlays, leaves).
+    if (ALPHA_TEST && draw.params.y <= 0.5 && tex.a < 0.99) {
+        tex = textureLod(atlas, vUV, 0.0);
+    }
     if (ALPHA_TEST) {
         if (tex.a < draw.params.x) {
             discard;
@@ -1488,7 +1476,7 @@ void main() {
     // After the derivatives and outside their branch: this is arithmetic on the
     // answer, not another question about the neighbourhood.
     if (foliage) {
-        normal = foliageNormal(normal);
+        normal = foliageNormal(normal, material);
     }
     // Waves, before anything asks which way the water faces. They are a change
     // to the normal and to nothing else, so every answer already built on the
@@ -1506,8 +1494,9 @@ void main() {
         // the height it is seen from, times a pixel's angle. Once the shortest
         // wave (about five blocks) spans fewer than two or three pixels, one
         // sample of it is aliasing, and it sparkles in the sun's path.
-        float footprint = dot(vRelative, vRelative)
-                / max(abs(vRelative.y), 0.05) * (1.0 / 800.0);
+        vec3 fromEye = vRelative - frame.eye.xyz;
+        float footprint = dot(fromEye, fromEye)
+                / max(abs(fromEye.y), 0.05) * (1.0 / 800.0);
         g *= 1.0 - smoothstep(1.0, 2.5, footprint);
         vec2 slope = g * (WAVE_SLOPE * frame.water.x);
         normal = normalize(vec3(-slope.x, 1.0, -slope.y));
@@ -1526,7 +1515,7 @@ void main() {
         // fades to a quarter of itself as the view flattens, which leaves the
         // horizon the smooth mirror it was before the waves and turns the
         // banding into glitter.
-        float facing = clamp(dot(still, normalize(-vRelative)), 0.0, 1.0);
+        float facing = clamp(dot(still, normalize(frame.eye.xyz - vRelative)), 0.0, 1.0);
         mirrorNormal = normalize(mix(still, normal, 0.25 + 0.75 * facing));
         // What the tilt does to the light the surface catches. The fresnel term
         // alone would leave the water flat wherever the reflection is weak —
@@ -1625,7 +1614,7 @@ void main() {
             // takes the hard band off the top of a block near a carried torch,
             // where the light runs almost along the surface and the answer was
             // all or nothing across a pixel.
-            float belief = clamp(0.35 + dot(normal, normalize(toSource)), 0.0, 1.0);
+            float belief = clamp(0.35 + dot(normal, toSource / max(distance, 0.0001)), 0.0, 1.0);
             level *= 1.0 - lightBlocked(normal, toSource, distance) * belief;
         }
         if (level > 0.0) {
@@ -1760,7 +1749,7 @@ void main() {
     // far end of it.
     vec3 fogRgb = frame.fogColor.rgb;
     if (frame.surface.w > 0.0 && mode != 0 && frame.sun.y > 0.0) {
-        float facing = dot(normalize(vRelative), frame.sun.xyz);
+        float facing = dot(normalize(vRelative - frame.eye.xyz), frame.sun.xyz);
         // Squared with its sign kept: -1 looking away from the sun, 0 across
         // it, +1 into it, and the square narrows both ends without a second
         // curve or a pow. One signed number covers warm and cool, which is
@@ -1963,7 +1952,7 @@ void main() {
                 // and absorption and foam both ride on this number.
                 float dHere = max(distanceOf(here), 1.0e-4);
                 float dBed = distanceOf(straightDepth);
-                float through = max(vRelative.y * (1.0 - dBed / dHere), 0.0);
+                float through = max((vRelative.y - frame.eye.y) * (1.0 - dBed / dHere), 0.0);
                 // Per block, and each channel its own. Not physical constants:
                 // the sea in this game is a handful of blocks deep, so the real
                 // ones would do nothing at all over that distance.
@@ -2007,8 +1996,7 @@ void main() {
                 // keeps being redrawn over there, same as before this fix.
                 // See WHY_NOT_WITH_RAY_QUERY.
 #ifndef RAY_QUERY
-                float trustBehind = smoothstep(0.0, CREATURE_LIKELY_DEPTH,
-                        distanceOf(behindDepth) - distanceOf(here));
+                float trustBehind = smoothstep(0.0, CREATURE_LIKELY_DEPTH, through);
 #endif
                 // Exactly what the blend would have done, done here: the frame
                 // times what the water lets through, plus the water itself.
@@ -2067,7 +2055,7 @@ void main() {
             // a third darker than the horizon it used to be given — which is
             // why looking down at ice used to change nothing that could be
             // measured, let alone seen.
-            vec3 toIceEye = normalize(-vRelative);
+            vec3 toIceEye = normalize(frame.eye.xyz - vRelative);
             vec3 iceSky = skyAlong(reflect(-toIceEye, normal), fogRgb);
             shaded = mix(shaded, iceSky, sheen);
             // Where it turns into sky it stops being see-through, exactly as
@@ -2089,7 +2077,7 @@ void main() {
             float mirror = fresnel(mirrorNormal) * water;
             // Worked out before the march rather than inside it, because the
             // sky is the answer whether or not the march ever runs.
-            vec3 toEye = normalize(-vRelative);
+            vec3 toEye = normalize(frame.eye.xyz - vRelative);
             vec3 ray = reflect(-toEye, mirrorNormal);
             // What the surface shows: the sky along that ray by default, and
             // whatever is actually standing there when the march finds it.
@@ -2275,8 +2263,11 @@ void main() {
         // anybody looks at for a shadow. The floor of 0.006 is the composite's
         // test for "is there terrain here" — a black sky share must not read
         // as no terrain.
+        bool isPlant = material == MATERIAL_PLANT
+                || material == MATERIAL_PLANT_TALL_LOWER
+                || material == MATERIAL_PLANT_TALL_UPPER;
         outColor = vec4(shaded, emits > 0.0
-                ? 0.5 + 0.5 * emits * fogKeep
-                : max(0.006, skyLight * 0.49));
+                ? 0.504 + 0.496 * emits * fogKeep
+                : (isPlant ? 0.255 + skyLight * 0.24 : max(0.006, skyLight * 0.24)));
     }
 }

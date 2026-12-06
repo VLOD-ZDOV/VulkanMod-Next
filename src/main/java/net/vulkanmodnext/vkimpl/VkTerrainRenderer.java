@@ -202,6 +202,8 @@ final class VkTerrainRenderer {
     private long[] translucentFences;
     private int translucentCompositeProgram;
     private int translucentInvSizeUniform = -1;
+    private int translucentDepthUniform = -1;
+    private int translucentWriteDepthUniform = -1;
     /**
      * How long the card spends on the OpenGL half of our work.
      *
@@ -364,6 +366,8 @@ final class VkTerrainRenderer {
     private int[] spriteOverlays = new int[64];
     /** Which batches are the shimmer of enchanted armour rather than a skin. */
     private boolean[] spriteGlints = new boolean[64];
+    /** Shadow-only creature batches (first-person self-shadow in RT BLAS, not rasterized). */
+    private boolean[] spriteShadowOnly = new boolean[64];
     private int spriteBatchCount;
     private int spriteFrameVertices;
     private int spriteFrameBatches;
@@ -496,7 +500,7 @@ final class VkTerrainRenderer {
      * depth, and everything after them is tested against what they wrote.
      */
     private static final int SUBPASS_CREATURES = 0;
-    private static final int SUBPASS_TRANSLUCENT = 1;
+    private static final int SUBPASS_TRANSLUCENT = 0;
 
     /**
      * Vanilla's layer ordinals: SOLID, CUTOUT_MIPPED, CUTOUT, TRANSLUCENT.
@@ -751,6 +755,8 @@ final class VkTerrainRenderer {
     private long translucentImage;
     private long translucentMemory;
     private long translucentView;
+    private long creatureFramebuffer;
+    private long creatureRenderPass;
     private long translucentFramebuffer;
     private long translucentRenderPass;
     private int glTranslucentMemoryObject;
@@ -1114,6 +1120,44 @@ final class VkTerrainRenderer {
      */
     private final java.nio.FloatBuffer modelViewMatrix =
             org.lwjgl.BufferUtils.createFloatBuffer(16);
+    private final float[] suppliedModelView = new float[16];
+    private final float[] suppliedProjection = new float[16];
+    private volatile boolean hasSuppliedMatrices;
+
+    synchronized void setViewMatrices(float[] modelView, float[] projection) {
+        if (modelView != null && modelView.length >= 16
+                && projection != null && projection.length >= 16) {
+            System.arraycopy(modelView, 0, suppliedModelView, 0, 16);
+            System.arraycopy(projection, 0, suppliedProjection, 0, 16);
+            hasSuppliedMatrices = true;
+        }
+    }
+
+    synchronized void onWorldUnload() {
+        hasPreviousFrame = false;
+        accumHasHistory = false;
+        if (rayTracing != null) {
+            rayTracing.clearWorld();
+        }
+    }
+
+    private void loadProjectionMatrix() {
+        projectionMatrix.clear();
+        if (hasSuppliedMatrices) {
+            projectionMatrix.put(suppliedProjection).flip();
+        } else {
+            GL11C.glGetFloatv(org.lwjgl.opengl.GL11.GL_PROJECTION_MATRIX, projectionMatrix);
+        }
+    }
+
+    private void loadModelViewMatrix() {
+        modelViewMatrix.clear();
+        if (hasSuppliedMatrices) {
+            modelViewMatrix.put(suppliedModelView).flip();
+        } else {
+            GL11C.glGetFloatv(org.lwjgl.opengl.GL11.GL_MODELVIEW_MATRIX, modelViewMatrix);
+        }
+    }
     private final int[] compositeAoOnlyUniforms = {-1, -1};
     private final int[] compositeMotionUniforms = {-1, -1};
     private final int[] compositeMotionGhostUniforms = {-1, -1};
@@ -1232,6 +1276,12 @@ final class VkTerrainRenderer {
         return SHARED_SEMAPHORES
                 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                 : VK_IMAGE_LAYOUT_GENERAL;
+    }
+
+    private static int glSharedLayout() {
+        return SHARED_SEMAPHORES
+                ? EXTSemaphore.GL_LAYOUT_SHADER_READ_ONLY_EXT
+                : EXTSemaphore.GL_LAYOUT_GENERAL_EXT;
     }
 
     /**
@@ -1380,6 +1430,10 @@ final class VkTerrainRenderer {
                     // attachment as well as sampled, and both have to be inside
                     // the acquire's scope.
                     .dstAccessMask(release ? 0 : VK_ACCESS_SHADER_READ_BIT
+                            | (withTranslucent && i == 0
+                                    ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                                            | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                    : 0)
                             | (i == 1 ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
                                       | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0))
                     .oldLayout(i == 1 ? depthLayout : sharedLayout())
@@ -2551,7 +2605,7 @@ final class VkTerrainRenderer {
         } else {
             sb.append(sceneOcclusionFrames).append(" frames shaded, depth copy ")
                     .append(sceneDepthUsable ? "ok" : "REFUSED")
-                    .append(", colour copy ").append(sceneColourUsable ? "ok" : "REFUSED")
+                    .append(", blended in place")
                     .append(showOcclusion ? ", showing the occlusion term alone" : "");
             if (sceneStateAsFound != null) {
                 sb.append("\n    handed: ").append(sceneStateAsFound);
@@ -2918,6 +2972,8 @@ final class VkTerrainRenderer {
             // are fetched by the vertex shader from the storage buffer.
             ByteBuffer drawPush = stack.calloc(16);
             drawPush.putFloat(0, cutoff);
+            // Vanilla disables mipmaps on CUTOUT (tall grass, flowers, rails).
+            drawPush.putFloat(4, layerOrdinal == LAYER_CUTOUT ? 1.0f : 0.0f);
             vkCmdPushConstants(commandBuffer, pipelineLayout,
                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, drawPush);
             long geometry = mirror.geometryBuffer();
@@ -3411,6 +3467,11 @@ final class VkTerrainRenderer {
 
     synchronized boolean submitSprites(ByteBuffer vertices, int vertexCount, int slot, float cutoff,
                                        int overlay, boolean glint) {
+        return submitSprites(vertices, vertexCount, slot, cutoff, overlay, glint, false);
+    }
+
+    synchronized boolean submitSprites(ByteBuffer vertices, int vertexCount, int slot, float cutoff,
+                                       int overlay, boolean glint, boolean shadowOnly) {
         if (vertices == null || slot < 0 || slot >= SPRITE_SLOTS) {
             return false;
         }
@@ -3453,6 +3514,7 @@ final class VkTerrainRenderer {
         spriteCutoffs[b] = cutoff;
         spriteOverlays[b] = overlay;
         spriteGlints[b] = glint;
+        spriteShadowOnly[b] = shadowOnly;
         spriteScratchVertices += vertexCount;
         return true;
     }
@@ -3466,12 +3528,15 @@ final class VkTerrainRenderer {
         float[] cutoffs = new float[want];
         int[] overlays = new int[want];
         boolean[] glints = new boolean[want];
+        boolean[] shadowOnly = new boolean[want];
         System.arraycopy(spriteBatches, 0, batches, 0, spriteBatchCount * 3);
         System.arraycopy(spriteCutoffs, 0, cutoffs, 0, spriteBatchCount);
         System.arraycopy(spriteOverlays, 0, overlays, 0, spriteBatchCount);
         System.arraycopy(spriteGlints, 0, glints, 0, spriteBatchCount);
+        System.arraycopy(spriteShadowOnly, 0, shadowOnly, 0, spriteBatchCount);
         spriteOverlays = overlays;
         spriteGlints = glints;
+        spriteShadowOnly = shadowOnly;
         spriteBatches = batches;
         spriteCutoffs = cutoffs;
         return true;
@@ -3610,6 +3675,9 @@ final class VkTerrainRenderer {
         LongBuffer setHandle = stack.mallocLong(1);
         long boundTexture = 0;
         for (int b = 0; b < spriteBatchCount; b++) {
+            if (spriteShadowOnly[b]) {
+                continue;
+            }
             int first = spriteBatches[b * 3];
             int count = spriteBatches[b * 3 + 1];
             int sheet = spriteBatches[b * 3 + 2];
@@ -4013,7 +4081,8 @@ final class VkTerrainRenderer {
         // Sprites are drawn in this pass, so a frame with particles and no
         // water still needs it. Without that second term, standing in a desert
         // and breaking a block put the particles nowhere at all.
-        if (cardStoppedAnswering || translucentFramebuffer == 0 || !canReturnDepth()
+        if (cardStoppedAnswering || translucentFramebuffer == 0 || creatureFramebuffer == 0
+                || !canReturnDepth()
                 || (chunkCount == 0 && spriteBatchCount == 0)) {
             // With no way to get the game's depth back, drawing the layer
             // would be worse than leaving it where it is.
@@ -4084,15 +4153,18 @@ final class VkTerrainRenderer {
                         queryPool, slot * 4 + 2);
             }
 
-            // One clear value only: the depth attachment is loaded, not cleared.
+            // Pass 1: creatures draw into translucentImage + depthImage + colorImage
+            // so water refraction sees submerged entities and post-pass occlusion
+            // reads the creature rather than the grass behind it.
             VkClearValue.Buffer clears = VkClearValue.calloc(1, stack);
             clears.get(0).color().float32(0, 0.0f).float32(1, 0.0f).float32(2, 0.0f).float32(3, 0.0f);
+            VkRect2D renderArea = VkRect2D.calloc(stack)
+                    .extent(VkExtent2D.calloc(stack).width(width).height(height));
             VkRenderPassBeginInfo rpBegin = VkRenderPassBeginInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO)
-                    .renderPass(translucentRenderPass)
-                    .framebuffer(translucentFramebuffer)
-                    .renderArea(VkRect2D.calloc(stack)
-                            .extent(VkExtent2D.calloc(stack).width(width).height(height)))
+                    .renderPass(creatureRenderPass)
+                    .framebuffer(creatureFramebuffer)
+                    .renderArea(renderArea)
                     .pClearValues(clears);
             vkCmdBeginRenderPass(cmd, rpBegin, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -4104,22 +4176,23 @@ final class VkTerrainRenderer {
             scissor.get(0).extent(VkExtent2D.calloc(stack).width(width).height(height));
             vkCmdSetScissor(cmd, 0, scissor);
 
-            // Creatures first, in the subpass that owns the depth attachment,
-            // so that everything after them is tested against where they are.
             if (sprites) {
                 drawSprites(stack, cmd, true);
             }
-            // Once, always, whether or not anything was drawn above: the pass
-            // has two subpasses and a command buffer that ends inside the first
-            // of them is not a valid recording.
-            vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdEndRenderPass(cmd);
 
-            // Particles and weather next, water last, which is the order
-            // vanilla draws them in: a bubble behind a water surface has to end
-            // up under the water's colour rather than over it. Depth does not
-            // settle it between these two — the attachment is read-only from
-            // here on, so nothing in this subpass occludes anything else in it
-            // — which leaves the order of the draws as the whole of the answer.
+            // Pass 2: particles, weather, and translucent terrain (water/glass)
+            // reading updated depthImage and colorImage.
+            VkRenderPassBeginInfo rpTranslucent = VkRenderPassBeginInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO)
+                    .renderPass(translucentRenderPass)
+                    .framebuffer(translucentFramebuffer)
+                    .renderArea(renderArea);
+            vkCmdBeginRenderPass(cmd, rpTranslucent, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindIndexBuffer(cmd, quadIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdSetViewport(cmd, 0, viewport);
+            vkCmdSetScissor(cmd, 0, scissor);
+
             if (sprites) {
                 drawSprites(stack, cmd, false);
             }
@@ -4147,7 +4220,8 @@ final class VkTerrainRenderer {
             if (SHARED_SEMAPHORES) {
                 submit.waitSemaphoreCount(1)
                         .pWaitSemaphores(stack.longs(vkTranslucentWaitSemaphore))
-                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT))
+                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT))
                         .pSignalSemaphores(stack.longs(vkTranslucentSignalSemaphore));
                 translucentSignalFenceValue++;
             }
@@ -4210,8 +4284,12 @@ final class VkTerrainRenderer {
         }
         try (MemoryStack stack = stackPush()) {
             IntBuffer noBuffers = stack.mallocInt(0);
-            IntBuffer textures = stack.ints(glDepthTexture);
-            IntBuffer layouts = stack.ints(glDepthHandoffLayout());
+            IntBuffer textures = depthShared && EXTERNAL_QUEUE_TRANSFER
+                    ? stack.ints(glDepthTexture, glColorTexture)
+                    : stack.ints(glDepthTexture);
+            IntBuffer layouts = depthShared && EXTERNAL_QUEUE_TRANSFER
+                    ? stack.ints(glDepthHandoffLayout(), glSharedLayout())
+                    : stack.ints(glDepthHandoffLayout());
             translucentWaitFenceValue++;
             setFenceValue(glTranslucentSignalSemaphore, translucentWaitFenceValue);
             EXTSemaphore.glSignalSemaphoreEXT(glTranslucentSignalSemaphore, noBuffers, textures, layouts);
@@ -4295,8 +4373,12 @@ final class VkTerrainRenderer {
         try (MemoryStack stack = stackPush()) {
             if (SHARED_SEMAPHORES) {
                 IntBuffer noBuffers = stack.mallocInt(0);
-                IntBuffer textures = stack.ints(glTranslucentTexture);
-                IntBuffer layouts = stack.ints(EXTSemaphore.GL_LAYOUT_SHADER_READ_ONLY_EXT);
+                IntBuffer textures = depthShared && EXTERNAL_QUEUE_TRANSFER
+                        ? stack.ints(glTranslucentTexture, glColorTexture, glDepthTexture)
+                        : stack.ints(glTranslucentTexture);
+                IntBuffer layouts = depthShared && EXTERNAL_QUEUE_TRANSFER
+                        ? stack.ints(glSharedLayout(), glSharedLayout(), glSharedDepthLayout())
+                        : stack.ints(glSharedLayout());
                 setFenceValue(glTranslucentWaitSemaphore, translucentSignalFenceValue);
                 EXTSemaphore.glWaitSemaphoreEXT(glTranslucentWaitSemaphore, noBuffers, textures, layouts);
             }
@@ -4313,16 +4395,33 @@ final class VkTerrainRenderer {
             GL11C.glDisable(org.lwjgl.opengl.GL11.GL_ALPHA_TEST);
             GL11C.glDisable(GL11C.GL_CULL_FACE);
             GL11C.glDisable(GL11C.GL_SCISSOR_TEST);
-            // Occlusion was settled by the depth test in the Vulkan pass, so
-            // this only has to put the colour down in the right proportion.
-            GL11C.glDisable(GL11C.GL_DEPTH_TEST);
-            GL11C.glDepthMask(false);
+            // Export creature+terrain depth back to OpenGL's own depth buffer when
+            // sharedDepth is inactive, so post-pass occlusion/god-rays see creatures
+            // instead of plants behind them. Never read glDepthTexture while it is
+            // bound as the active FBO depth attachment (depthShared).
+            boolean writeDepth = !depthShared && glDepthTexture != 0
+                    && translucentWriteDepthUniform != -1 && translucentDepthUniform != -1;
+            if (writeDepth) {
+                GL11C.glEnable(GL11C.GL_DEPTH_TEST);
+                GL11C.glDepthFunc(GL11C.GL_LEQUAL);
+                GL11C.glDepthMask(true);
+            } else {
+                GL11C.glDisable(GL11C.GL_DEPTH_TEST);
+                GL11C.glDepthMask(false);
+            }
             GL11C.glEnable(GL11C.GL_BLEND);
             // The target holds premultiplied colour, so the source is added as
             // it is rather than being scaled by its alpha a second time.
             GL11C.glBlendFunc(GL11C.GL_ONE, GL11C.GL_ONE_MINUS_SRC_ALPHA);
 
             GL20C.glUseProgram(translucentCompositeProgram);
+            if (translucentWriteDepthUniform != -1) {
+                GL20C.glUniform1f(translucentWriteDepthUniform, writeDepth ? 1.0f : 0.0f);
+            }
+            if (writeDepth) {
+                GL13C.glActiveTexture(GL13C.GL_TEXTURE1);
+                GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, glDepthTexture);
+            }
             GL13C.glActiveTexture(GL13C.GL_TEXTURE0);
             GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, glTranslucentTexture);
 
@@ -4545,7 +4644,7 @@ final class VkTerrainRenderer {
             // after the whole frame would have to tell sky from a distant hill,
             // and the only thing that could answer is a depth buffer the game
             // keeps as a renderbuffer and will not let anyone read.
-            if (skyGradient > 0.0f) {
+            if (skyGradient > 0.0f && fogState[3] > 0.5f) {
                 paintSkyGradient();
             }
 
@@ -4659,8 +4758,7 @@ final class VkTerrainRenderer {
         // LWJGL 3. The LWJGL 2 spelling compiles here and then fails to link
         // in the game. GL11C has no counterpart in LWJGL 2 at all, so naming
         // it is the compiler checking that this is the right library.
-        projectionMatrix.clear();
-        GL11C.glGetFloatv(org.lwjgl.opengl.GL11.GL_PROJECTION_MATRIX, projectionMatrix);
+        loadProjectionMatrix();
         float m0 = projectionMatrix.get(0);
         float m5 = projectionMatrix.get(5);
         float m10 = projectionMatrix.get(10);
@@ -4692,8 +4790,19 @@ final class VkTerrainRenderer {
             GL20C.glUniform1f(aoRadiusUniform, aoRadius);
             GL20C.glUniform1f(aoStrengthUniform, aoStrength);
             if (aoCamWrapUniform >= 0) {
-                GL20C.glUniform3f(aoCamWrapUniform, wrapForJitter(viewWorldX),
-                        wrapForJitter(viewWorldY), wrapForJitter(viewWorldZ));
+                GL20C.glUniform3f(aoCamWrapUniform,
+                        wrapForJitter(viewWorldX + cameraOffset[0]),
+                        wrapForJitter(viewWorldY + cameraOffset[1]),
+                        wrapForJitter(viewWorldZ + cameraOffset[2]));
+            }
+            loadModelViewMatrix();
+            if (aoCol0Uniform >= 0) {
+                GL20C.glUniform3f(aoCol0Uniform, modelViewMatrix.get(0),
+                        modelViewMatrix.get(1), modelViewMatrix.get(2));
+                GL20C.glUniform3f(aoCol1Uniform, modelViewMatrix.get(4),
+                        modelViewMatrix.get(5), modelViewMatrix.get(6));
+                GL20C.glUniform3f(aoCol2Uniform, modelViewMatrix.get(8),
+                        modelViewMatrix.get(9), modelViewMatrix.get(10));
             }
             writeContactSun();
             writeCloudShadow();
@@ -4795,8 +4904,6 @@ final class VkTerrainRenderer {
             GL20C.glUniform3f(aoSunUniform, 0.0f, 0.0f, 0.0f);
             return;
         }
-        modelViewMatrix.clear();
-        GL11C.glGetFloatv(org.lwjgl.opengl.GL11.GL_MODELVIEW_MATRIX, modelViewMatrix);
         float x = sunDirection[0];
         float y = sunDirection[1];
         float z = sunDirection[2];
@@ -4862,14 +4969,6 @@ final class VkTerrainRenderer {
                 (float) perBlock, (float) (cloudHeight + 0.33 - eyeY));
         GL20C.glUniform3f(aoSunWorldUniform,
                 sunDirection[0], sunDirection[1], sunDirection[2]);
-        modelViewMatrix.clear();
-        GL11C.glGetFloatv(org.lwjgl.opengl.GL11.GL_MODELVIEW_MATRIX, modelViewMatrix);
-        GL20C.glUniform3f(aoCol0Uniform, modelViewMatrix.get(0),
-                modelViewMatrix.get(1), modelViewMatrix.get(2));
-        GL20C.glUniform3f(aoCol1Uniform, modelViewMatrix.get(4),
-                modelViewMatrix.get(5), modelViewMatrix.get(6));
-        GL20C.glUniform3f(aoCol2Uniform, modelViewMatrix.get(8),
-                modelViewMatrix.get(9), modelViewMatrix.get(10));
         GL13C.glActiveTexture(GL13C.GL_TEXTURE2);
         GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, sheet);
         GL13C.glActiveTexture(GL13C.GL_TEXTURE0);
@@ -5045,17 +5144,20 @@ final class VkTerrainRenderer {
                         + "            ? viewPos(uv + ex, dr1) - p : p - viewPos(uv - ex, dl1);\n"
                         + "    vec3 gy = abs(2.0 * du1 - du2 - d) < abs(2.0 * dd1 - dd2 - d)\n"
                         + "            ? viewPos(uv + ey, du1) - p : p - viewPos(uv - ey, dd1);\n"
-                        + "    vec3 n = normalize(cross(gx, gy));\n"
+                        + "    vec3 cr = cross(gx, gy);\n"
+                        + "    float crLen2 = dot(cr, cr);\n"
+                        + "    vec3 n = crLen2 > 1.0e-12 ? cr * inversesqrt(crLen2) : vec3(0.0, 0.0, 1.0);\n"
                         + "    if (dot(n, p) > 0.0) n = -n;\n"
                         // A radius in blocks becomes a radius on screen by
                         // dividing by distance, which is the whole of
                         // perspective.
-                        + "    float scale = uRadius / (uProj.x * 2.0 * max(-p.z, 0.1));\n"
+                        + "    vec2 scale = vec2(uRadius / (uProj.x * 2.0 * max(-p.z, 0.1)),\n"
+                        + "                      uRadius / (uProj.y * 2.0 * max(-p.z, 0.1)));\n"
                         // Capped, because standing with your nose against a wall
                         // projects a radius of several blocks across more than
                         // the whole screen, and a neighbourhood spread that wide
                         // is not a neighbourhood — it is the rest of the picture.
-                        + "    scale = min(scale, 0.15);\n"
+                        + "    scale = min(scale, vec2(0.15));\n"
                         // Where this point is in the world, in world axes and
                         // reduced against a lattice the camera is already
                         // reduced against. Both marches below hash it, and it is
@@ -5093,17 +5195,19 @@ final class VkTerrainRenderer {
                         // wider than the grain the blur was written to remove.
                         // This one never takes a sine and never lets a number
                         // grow: fractions multiplied by fractions.
-                        + "    vec3 h3 = fract((uCamWrap + rel) * vec3(0.1031, 0.1030, 0.0973));\n"
-                        + "    h3 += dot(h3, h3.yzx + 33.33);\n"
-                        + "    float a = fract((h3.x + h3.y) * h3.z) * 6.2831853;\n"
-                        + "    float occlusion = 0.0;\n"
-                        + "    for (int i = 0; i < 16; i++) {\n"
+                        + "    float ao = 1.0;\n"
+                        + "    if (uStrength > 0.0) {\n"
+                        + "        vec3 h3 = fract((uCamWrap + rel) * vec3(0.1031, 0.1030, 0.0973));\n"
+                        + "        h3 += dot(h3, h3.yzx + 33.33);\n"
+                        + "        float a = fract((h3.x + h3.y) * h3.z) * 6.2831853;\n"
+                        + "        float occlusion = 0.0;\n"
+                        + "        for (int i = 0; i < 16; i++) {\n"
                         // The golden angle, so consecutive samples never line up
                         // however many of them there are, and a square root on
                         // the distance, so the sixteen cover the disc evenly
                         // instead of crowding its middle.
-                        + "        float t = a + float(i) * 2.3999632;\n"
-                        + "        float reach = sqrt((float(i) + 0.5) * 0.0625);\n"
+                        + "            float t = a + float(i) * 2.3999632;\n"
+                        + "            float reach = sqrt((float(i) + 0.5) * 0.0625);\n"
                         // The share of the answer this sample speaks for, known
                         // before anything is read and the same every frame. It
                         // is what makes the total a fraction rather than a sum:
@@ -5112,13 +5216,13 @@ final class VkTerrainRenderer {
                         // neighbourhood that is in the way — a number between
                         // zero and one whatever the geometry does, and one that
                         // does not change if the sample count ever does.
-                        + "        float share = 1.0 - reach * reach;\n"
-                        + "        vec2 suv = uv + vec2(cos(t), sin(t)) * scale * reach;\n"
-                        + "        float sd = texture2D(uSource, suv).r;\n"
-                        + "        if (sd >= 0.9999) continue;\n"
-                        + "        vec3 diff = viewPos(suv, sd) - p;\n"
-                        + "        float len = length(diff);\n"
-                        + "        if (len < 0.0001) continue;\n"
+                        + "            float share = 1.0 - reach * reach;\n"
+                        + "            vec2 suv = uv + vec2(cos(t), sin(t)) * scale * reach;\n"
+                        + "            float sd = texture2D(uSource, suv).r;\n"
+                        + "            if (sd >= 0.9999) continue;\n"
+                        + "            vec3 diff = viewPos(suv, sd) - p;\n"
+                        + "            float len = length(diff);\n"
+                        + "            if (len < 0.0001) continue;\n"
                         // In front of the surface and near enough to matter. The
                         // bias keeps a flat wall from shading itself, which is
                         // what the depth buffer's own steps would otherwise do.
@@ -5134,8 +5238,8 @@ final class VkTerrainRenderer {
                         // distance and shows nothing. A fixed bias cannot answer
                         // both: set for the near end it leaves the far end
                         // striped, set for the far end it erases the near.
-                        + "        float bias = 0.02 + 0.0004 * (-p.z);\n"
-                        + "        float front = max(0.0, dot(n, diff / len) - bias);\n"
+                        + "            float bias = 0.02 + 0.0004 * (-p.z);\n"
+                        + "            float front = max(0.0, dot(n, diff / len) - bias);\n"
                         // Fading to nothing at the edge of the radius rather
                         // than being cut off there. A sample that counts in full
                         // right up to the edge and then stops is a step in the
@@ -5146,9 +5250,9 @@ final class VkTerrainRenderer {
                         // one term before, and where a seam brought a neighbour
                         // closer than its place on the disc implied, the share
                         // it was allowed grew with it.
-                        + "        float range = clamp(1.0 - (len * len) / (uRadius * uRadius), 0.0, 1.0);\n"
-                        + "        occlusion += front * share * range;\n"
-                        + "    }\n"
+                        + "            float range = clamp(1.0 - (len * len) / (uRadius * uRadius), 0.0, 1.0);\n"
+                        + "            occlusion += front * share * range;\n"
+                        + "        }\n"
                         // Divided by the shares, so what multiplies the strength
                         // is how much of the neighbourhood is in the way.
                         //
@@ -5161,7 +5265,8 @@ final class VkTerrainRenderer {
                         // the slider is now the useful range, which is the point
                         // of a slider; the setting that looked right at half of
                         // the old scale is the whole of this one.
-                        + "    float ao = 1.0 - uStrength * (occlusion * 0.125) * 0.6;\n"
+                        + "        ao = 1.0 - uStrength * (occlusion * 0.125) * 0.6;\n"
+                        + "    }\n"
                         // A short shadow along the ground towards the sun, from
                         // the same depth image and the same reconstructed
                         // position. What this adds over the sixteen samples
@@ -5209,9 +5314,11 @@ final class VkTerrainRenderer {
                         // hash needs a number it can tell apart from its
                         // neighbour, and a single-precision world coordinate at
                         // Minecraft's range cannot give it one.
-                        + "        vec3 wh = fract((uCamWrap + rel) * vec3(0.4127, 0.4013, 0.3971));\n"
+                        + "        vec3 qpos = floor((uCamWrap + rel) * 16.0) * 0.0625;\n"
+                        + "        vec3 wh = fract(qpos * vec3(0.4127, 0.4013, 0.3971));\n"
                         + "        wh += dot(wh, wh.yzx + 33.33);\n"
-                        + "        float jitter = fract((wh.x + wh.y) * wh.z);\n"
+                        + "        float jitter = fract((wh.x + wh.y) * wh.z) * 0.35;\n"
+                        + "        float sunFade = smoothstep(0.0, 0.18, dot(n, uSun));\n"
                         + "        for (int i = 1; i <= 8; i++) {\n"
                         + "            vec3 s = rp + uSun * (CONTACT_STEP * (float(i) + jitter));\n"
                         // Behind the eye, where there is no pixel to ask.
@@ -5226,18 +5333,11 @@ final class VkTerrainRenderer {
                         + "            float depthHere = linearZ(sd);\n"
                         + "            float rayHere = -s.z;\n"
                         + "            float gap = rayHere - depthHere;\n"
-                        // In front of the ray, and thin enough to be a thing
-                        // standing there rather than the far side of the world.
-                        // Without the thickness test every pixel with any
-                        // geometry nearer to the camera anywhere along the line
-                        // counts, and a hillside puts the whole valley in shade.
-                        + "            if (gap > 0.03 && gap < CONTACT_THICK) {\n"
-                        // Strongest against the thing casting it and gone by
-                        // the end of the reach, which is what makes it read as
-                        // contact rather than as a second helping of occlusion.
-                        + "                contact = max(contact, 1.0 - float(i) / 8.0);\n"
-                        + "            }\n"
+                        + "            float hit = smoothstep(0.035, 0.10, gap)\n"
+                        + "                    * (1.0 - smoothstep(CONTACT_THICK * 0.6, CONTACT_THICK, gap));\n"
+                        + "            contact = max(contact, hit * (1.0 - float(i) / 9.0));\n"
                         + "        }\n"
+                        + "        contact *= sunFade;\n"
                         + "    }\n"
                         // The shadow of the game's own clouds, cast onto whatever
                         // is in the picture. Nothing about it is invented: the
@@ -5309,11 +5409,7 @@ final class VkTerrainRenderer {
                         + "                float rise = uSunWorld.y * float(k);\n"
                         + "                if (gap2 > 0.05 && gap2 < 1.5 && rise >= 2.0) { cloud = 0.0; break; }\n"
                         + "            }\n"
-                        // Faded out with the sun near the horizon, where the
-                        // journey to the cloud layer is long enough that the
-                        // shadow lands a hundred blocks from anything overhead
-                        // and reads as a stain rather than as weather.
-                        + "            cloud *= clamp(uSunWorld.y * 3.0, 0.0, 1.0);\n"
+                        // Faded out with the sun near the horizon via sunRamp() in uCloudShadow.
                         + "        }\n"
                         + "    }\n"
                         // Faded towards the edge of the screen rather than stopped
@@ -5476,8 +5572,7 @@ final class VkTerrainRenderer {
             float dx = (float) (viewWorldX - previousViewX);
             float dy = (float) (viewWorldY - previousViewY);
             float dz = (float) (viewWorldZ - previousViewZ);
-            float[] inverse = new float[16];
-            if (!invert(currentMvp, inverse)) {
+            if (!invert(currentMvp, motionInverse)) {
                 identity(reprojectMatrix);
             } else {
                 // The camera's step, folded straight into the inverse rather
@@ -5486,15 +5581,14 @@ final class VkTerrainRenderer {
                 // is the same point translated and left homogeneous — so it is
                 // three rows gaining a multiple of the fourth, and no divide is
                 // forced into the middle of the product.
-                float[] shifted = new float[16];
                 for (int col = 0; col < 4; col++) {
-                    float w = inverse[col * 4 + 3];
-                    shifted[col * 4] = inverse[col * 4] + dx * w;
-                    shifted[col * 4 + 1] = inverse[col * 4 + 1] + dy * w;
-                    shifted[col * 4 + 2] = inverse[col * 4 + 2] + dz * w;
-                    shifted[col * 4 + 3] = w;
+                    float w = motionInverse[col * 4 + 3];
+                    motionShifted[col * 4] = motionInverse[col * 4] + dx * w;
+                    motionShifted[col * 4 + 1] = motionInverse[col * 4 + 1] + dy * w;
+                    motionShifted[col * 4 + 2] = motionInverse[col * 4 + 2] + dz * w;
+                    motionShifted[col * 4 + 3] = w;
                 }
-                multiply(previousMvp, shifted, reprojectMatrix);
+                multiply(previousMvp, motionShifted, reprojectMatrix);
             }
         }
 
@@ -5830,8 +5924,12 @@ final class VkTerrainRenderer {
      * rotation and a translation any more — the perspective divide is in there
      * — so none of the shortcuts for rigid transforms apply.
      */
-    private static boolean invert(float[] m, float[] out) {
-        float[] inv = new float[16];
+    private final float[] motionInverse = new float[16];
+    private final float[] motionShifted = new float[16];
+    private final float[] invertScratch = new float[16];
+
+    private boolean invert(float[] m, float[] out) {
+        float[] inv = invertScratch;
         inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
                 + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
         inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
@@ -6091,60 +6189,30 @@ final class VkTerrainRenderer {
                     GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, prevFbo);
                     return;
                 }
-                // And the colour, because the pass below reads what it writes.
-                GL30C.glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, sceneCopyFbo);
-                GL30C.glBlitFramebuffer(0, 0, width, height, 0, 0, width, height,
-                        GL11C.GL_COLOR_BUFFER_BIT, GL11C.GL_NEAREST);
-                // Asked as well, and for the harder reason: a refused colour
-                // copy leaves this texture black, and the passes that read it
-                // write what they read back over the whole frame. That is a world that
-                // has gone black with the hand still on top of it — the hand
-                // being drawn after all of this — which reads as the renderer
-                // having failed rather than as one copy having been refused.
-                if (!sceneColourBlitChecked) {
-                    sceneColourBlitChecked = true;
-                    int error = GL11C.glGetError();
-                    if (error != GL11C.GL_NO_ERROR) {
-                        sceneColourUsable = false;
-                        LOGGER.warn("The frame's colour would not copy into a texture (GL error"
-                                + " 0x{}), so scene occlusion and light shafts are off for this session:"
-                                + " both read that copy, and reading it empty paints the world"
-                                + " black", Integer.toHexString(error));
-                    }
-                }
                 GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, prevFbo);
-                if (!sceneColourUsable) {
-                    return;
-                }
 
                 if (wantOcclusion && aoPass(sceneDepthTexture)) {
                     GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, prevFbo);
                     GL11C.glViewport(0, 0, width, height);
+                    if (showOcclusion) {
+                        GL11C.glDisable(GL11C.GL_BLEND);
+                    } else {
+                        GL11C.glEnable(GL11C.GL_BLEND);
+                        GL11C.glBlendFunc(GL11C.GL_DST_COLOR, GL11C.GL_ZERO);
+                    }
                     GL20C.glUseProgram(sceneOcclusionProgram);
                     GL20C.glUniform2f(sceneOcclusionInvSize, 1.0f / width, 1.0f / height);
                     GL20C.glUniform1f(sceneOcclusionAoOnly, showOcclusion ? 1.0f : 0.0f);
                     GL13C.glActiveTexture(GL13C.GL_TEXTURE1);
-                    GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, aoTexture);
-                    GL13C.glActiveTexture(GL13C.GL_TEXTURE2);
                     GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, glColorTexture);
                     GL13C.glActiveTexture(GL13C.GL_TEXTURE0);
-                    GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, sceneCopyTexture);
+                    GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, aoTexture);
                     fullscreenQuad();
+                    GL11C.glDisable(GL11C.GL_BLEND);
                     sceneOcclusionFrames++;
-                    // The copy again, because the shafts below read the colour
-                    // and the darkening has just changed it. Shafts gathered
-                    // from the undarkened copy would carry light the picture no
-                    // longer has.
-                    if (wantRays) {
-                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, prevFbo);
-                        GL30C.glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, sceneCopyFbo);
-                        GL30C.glBlitFramebuffer(0, 0, width, height, 0, 0, width, height,
-                                GL11C.GL_COLOR_BUFFER_BIT, GL11C.GL_NEAREST);
-                        GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, prevFbo);
-                    }
                 }
                 if (wantRays) {
-                    rayPass(prevFbo);
+                    rayPass(prevFbo, sceneTexture);
                 }
             } finally {
                 org.lwjgl.opengl.GL11.glPopAttrib();
@@ -6168,9 +6236,7 @@ final class VkTerrainRenderer {
 
     /** Asked once, because the formats cannot change while a session runs. */
     private boolean sceneDepthBlitChecked;
-    private boolean sceneColourBlitChecked;
     private boolean toneBlitChecked;
-    private boolean sceneColourUsable = true;
     private boolean sceneDepthUsable = true;
     /**
      * How many frames this pass actually darkened since the last snapshot.
@@ -6191,8 +6257,6 @@ final class VkTerrainRenderer {
     private int sceneProbeFrames;
     private int sceneDepthTexture;
     private int sceneDepthFbo;
-    private int sceneCopyTexture;
-    private int sceneCopyFbo;
     private int sceneOcclusionProgram;
     private int sceneOcclusionInvSize;
     private int sceneOcclusionAoOnly;
@@ -6214,6 +6278,7 @@ final class VkTerrainRenderer {
     private int rayAddProgram;
     private int rayAddInvSize = -1;
     private int rayAddStrengthUniform = -1;
+    private int rayAddTintUniform = -1;
     private boolean raysFailed;
     /** How bright the shafts of light from the sun may be, 0 for off. */
     private float godRays;
@@ -6275,10 +6340,8 @@ final class VkTerrainRenderer {
      */
     private void computeSunScreen() {
         sunScreen[2] = 0.0f;
-        projectionMatrix.clear();
-        GL11C.glGetFloatv(org.lwjgl.opengl.GL11.GL_PROJECTION_MATRIX, projectionMatrix);
-        modelViewMatrix.clear();
-        GL11C.glGetFloatv(org.lwjgl.opengl.GL11.GL_MODELVIEW_MATRIX, modelViewMatrix);
+        loadProjectionMatrix();
+        loadModelViewMatrix();
         float x = sunDirection[0];
         float y = sunDirection[1];
         float z = sunDirection[2];
@@ -6330,7 +6393,7 @@ final class VkTerrainRenderer {
      * cannot break another mod, because everything it reads is a picture the
      * game has already finished drawing.
      */
-    private void rayPass(int prevFbo) {
+    private void rayPass(int prevFbo, int sceneTexture) {
         try {
             if (!ensureRayTargets()) {
                 return;
@@ -6344,7 +6407,7 @@ final class VkTerrainRenderer {
             GL13C.glActiveTexture(GL13C.GL_TEXTURE1);
             GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, sceneDepthTexture);
             GL13C.glActiveTexture(GL13C.GL_TEXTURE0);
-            GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, sceneCopyTexture);
+            GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, sceneTexture);
             fullscreenQuad();
 
             // Smoothed before it is added, the same way and with the same
@@ -6375,6 +6438,12 @@ final class VkTerrainRenderer {
             GL20C.glUseProgram(rayAddProgram);
             GL20C.glUniform2f(rayAddInvSize, 1.0f / width, 1.0f / height);
             GL20C.glUniform1f(rayAddStrengthUniform, godRays * sunScreen[2]);
+            float warm = Math.max(toneWarmth, 0.0f);
+            float cool = Math.max(-toneWarmth, 0.0f);
+            GL20C.glUniform3f(rayAddTintUniform,
+                    1.00f + 0.06f * warm - 0.22f * cool,
+                    0.92f - 0.03f * warm - 0.02f * cool,
+                    0.78f - 0.18f * warm + 0.27f * cool);
             GL13C.glActiveTexture(GL13C.GL_TEXTURE0);
             GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, rayTexture);
             fullscreenQuad();
@@ -6456,9 +6525,11 @@ final class VkTerrainRenderer {
                             // the line contributes nothing, and that absence is
                             // the shaft: the dark lanes are the shadows and the
                             // bright ones are the gaps.
-                            + "        float d = texture2D(uDepth, p).r;\n"
-                            + "        if (d >= 0.9999) {\n"
-                            + "            total += texture2D(uSource, p).rgb * weight;\n"
+                            + "        if (p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0) {\n"
+                            + "            float d = texture2D(uDepth, p).r;\n"
+                            + "            if (d >= 0.9999) {\n"
+                            + "                total += texture2D(uSource, p).rgb * weight;\n"
+                            + "            }\n"
                             + "        }\n"
                             + "        share += weight;\n"
                             + "        weight *= RAY_DECAY;\n"
@@ -6477,18 +6548,15 @@ final class VkTerrainRenderer {
                     "uniform sampler2D uSource;\n"
                             + "uniform vec2 uInvSize;\n"
                             + "uniform float uStrength;\n"
-                            // Warmed, because sunlight through air is warm and
-                            // the sky colour gathered above is not — taking the
-                            // sky's own colour straight gives blue shafts,
-                            // which read as fog rather than as light.
-                            + "const vec3 RAY_TINT = vec3(1.0, 0.92, 0.78);\n"
+                            + "uniform vec3 uTint;\n"
                             + "void main() {\n"
                             + "    vec2 uv = gl_FragCoord.xy * uInvSize;\n"
                             + "    gl_FragColor = vec4(texture2D(uSource, uv).rgb\n"
-                            + "            * RAY_TINT * uStrength * 0.6, 1.0);\n"
+                            + "            * uTint * uStrength * 0.6, 1.0);\n"
                             + "}\n");
             rayAddInvSize = GL20C.glGetUniformLocation(rayAddProgram, "uInvSize");
             rayAddStrengthUniform = GL20C.glGetUniformLocation(rayAddProgram, "uStrength");
+            rayAddTintUniform = GL20C.glGetUniformLocation(rayAddProgram, "uTint");
         }
     }
 
@@ -6519,6 +6587,8 @@ final class VkTerrainRenderer {
             return true;
         }
         destroySceneOcclusionTargets();
+        int prevFbo = GL11C.glGetInteger(GL30C.GL_FRAMEBUFFER_BINDING);
+        int prevTexture = GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D);
         sceneDepthTexture = GL11C.glGenTextures();
         GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, sceneDepthTexture);
         // The same twenty-four bits the game's own depth has, unless this card
@@ -6580,21 +6650,8 @@ final class VkTerrainRenderer {
         GL11C.glReadBuffer(GL11C.GL_NONE);
         boolean sceneTargetsComplete = GL30C.glCheckFramebufferStatus(GL30C.GL_FRAMEBUFFER)
                 == GL30C.GL_FRAMEBUFFER_COMPLETE;
-
-        sceneCopyTexture = GL11C.glGenTextures();
-        GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, sceneCopyTexture);
-        GL11C.glTexImage2D(GL11C.GL_TEXTURE_2D, 0, GL11C.GL_RGBA8, width, height,
-                0, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, (java.nio.ByteBuffer) null);
-        GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_MIN_FILTER, GL11C.GL_LINEAR);
-        GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_MAG_FILTER, GL11C.GL_LINEAR);
-        GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_WRAP_S, GL12C.GL_CLAMP_TO_EDGE);
-        GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_WRAP_T, GL12C.GL_CLAMP_TO_EDGE);
-        sceneCopyFbo = GL30C.glGenFramebuffers();
-        GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, sceneCopyFbo);
-        GL30C.glFramebufferTexture2D(GL30C.GL_FRAMEBUFFER, GL30C.GL_COLOR_ATTACHMENT0,
-                GL11C.GL_TEXTURE_2D, sceneCopyTexture, 0);
-        sceneTargetsComplete &= GL30C.glCheckFramebufferStatus(GL30C.GL_FRAMEBUFFER)
-                == GL30C.GL_FRAMEBUFFER_COMPLETE;
+        GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, prevFbo);
+        GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, prevTexture);
         if (!sceneTargetsComplete) {
             LOGGER.error("Scene occlusion targets incomplete; the effect is off for this session");
             destroySceneOcclusionTargets();
@@ -6604,8 +6661,7 @@ final class VkTerrainRenderer {
 
         if (sceneOcclusionProgram == 0) {
             sceneOcclusionProgram = buildQuadProgram(
-                    "uniform sampler2D uColor;\n"
-                            + "uniform sampler2D uAo;\n"
+                    "uniform sampler2D uAo;\n"
                             // The terrain as Vulkan drew it, for its alpha
                             // alone: the share of the sky this surface gets.
                             // Nothing else here knows it, and without it the
@@ -6621,7 +6677,6 @@ final class VkTerrainRenderer {
                             + "uniform float uAoOnly;\n"
                             + "void main() {\n"
                             + "    vec2 uv = gl_FragCoord.xy * uInvSize;\n"
-                            + "    vec3 c = texture2D(uColor, uv).rgb;\n"
                             // This pass runs over the finished frame, so a
                             // pixel here may be a creature or another mod's
                             // machine as easily as a block. Where the terrain
@@ -6633,19 +6688,21 @@ final class VkTerrainRenderer {
                             // and the old behaviour stands.
                             + "    vec2 shade = texture2D(uAo, uv).rg;\n"
                             + "    float ta = texture2D(uTerrain, uv).a;\n"
-                            + "    float sky = ta < 0.004 || ta > 0.5\n"
-                            + "            ? 1.0 : clamp(ta / 0.49, 0.0, 1.0);\n"
-                            + "    vec3 ao = vec3(shade.r * (1.0 - shade.g * sky));\n"
+                            + "    bool emissive = ta > 0.5;\n"
+                            + "    bool isPlant = !emissive && ta > 0.25;\n"
+                            + "    float sky = (ta < 0.004 || emissive) ? 1.0\n"
+                            + "            : clamp((isPlant ? ta - 0.255 : ta) / 0.24, 0.0, 1.0);\n"
+                            + "    float occ = isPlant ? mix(1.0, shade.r, 0.15) : shade.r;\n"
+                            + "    float sunSh = isPlant ? shade.g * 0.25 : shade.g;\n"
+                            + "    vec3 ao = emissive ? vec3(1.0) : vec3(occ * (1.0 - sunSh * sky));\n"
                             // The diagnostic shows occlusion alone, not
                             // occlusion times shadow: it answers one question.
-                            + "    gl_FragColor = vec4(mix(c * ao, vec3(shade.r), uAoOnly),\n"
-                            + "                        1.0);\n"
+                            + "    gl_FragColor = vec4(mix(ao, vec3(occ), uAoOnly), 1.0);\n"
                             + "}\n");
             int prev = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
             GL20C.glUseProgram(sceneOcclusionProgram);
-            GL20C.glUniform1i(GL20C.glGetUniformLocation(sceneOcclusionProgram, "uColor"), 0);
-            GL20C.glUniform1i(GL20C.glGetUniformLocation(sceneOcclusionProgram, "uAo"), 1);
-            GL20C.glUniform1i(GL20C.glGetUniformLocation(sceneOcclusionProgram, "uTerrain"), 2);
+            GL20C.glUniform1i(GL20C.glGetUniformLocation(sceneOcclusionProgram, "uAo"), 0);
+            GL20C.glUniform1i(GL20C.glGetUniformLocation(sceneOcclusionProgram, "uTerrain"), 1);
             sceneOcclusionInvSize =
                     GL20C.glGetUniformLocation(sceneOcclusionProgram, "uInvSize");
             sceneOcclusionAoOnly =
@@ -6665,14 +6722,6 @@ final class VkTerrainRenderer {
         if (sceneDepthTexture != 0) {
             GL11C.glDeleteTextures(sceneDepthTexture);
             sceneDepthTexture = 0;
-        }
-        if (sceneCopyFbo != 0) {
-            GL30C.glDeleteFramebuffers(sceneCopyFbo);
-            sceneCopyFbo = 0;
-        }
-        if (sceneCopyTexture != 0) {
-            GL11C.glDeleteTextures(sceneCopyTexture);
-            sceneCopyTexture = 0;
         }
         sceneTargetsWidth = 0;
         sceneTargetsHeight = 0;
@@ -6744,6 +6793,8 @@ final class VkTerrainRenderer {
         GL11C.glDisable(GL11C.GL_DEPTH_TEST);
         GL11C.glDisable(GL11C.GL_BLEND);
         GL11C.glDepthMask(false);
+        GL11C.glDisable(GL11C.GL_STENCIL_TEST);
+        GL11C.glColorMask(true, true, true, true);
 
         // One frame, a few seconds in, this pass says what it was given and
         // what it left. Three numbers from the middle of the screen: the frame
@@ -6910,30 +6961,39 @@ final class VkTerrainRenderer {
 
     /** Whether anything in the grading pass has something to do. */
     private boolean toneHasWork() {
-        return toneStrength > 0.0f || colourVision > 0.5f
+        return toneStrength > 0.0f || Math.abs(toneWarmth) > 0.005f
+                || colourVision > 0.5f
                 || sceneGamma < 49.5f || sceneGamma > 50.5f;
     }
     private int toneWidth;
     private int toneHeight;
+    private boolean toneHdr;
     private boolean toneFailed;
     private long toneFrames;
     private float toneStrength;
     private float toneWarmth;
 
     private boolean ensureToneTargets(int prevFbo, int prevTexture) {
-        if (toneTexture != 0 && toneWidth == width && toneHeight == height && toneProgram != 0) {
+        boolean wantHdr = hdrFrameActive();
+        if (toneTexture != 0 && toneWidth == width && toneHeight == height
+                && toneProgram != 0 && toneHdr == wantHdr) {
             return true;
         }
         destroyToneTargets();
         try {
             toneTexture = GL11C.glGenTextures();
-            GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, toneTexture);
-            GL11C.glTexImage2D(GL11C.GL_TEXTURE_2D, 0, GL11C.GL_RGBA8, width, height,
-                    0, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, (java.nio.ByteBuffer) null);
-            GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_MIN_FILTER, GL11C.GL_LINEAR);
-            GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_MAG_FILTER, GL11C.GL_LINEAR);
-            GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_WRAP_S, GL12C.GL_CLAMP_TO_EDGE);
-            GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_WRAP_T, GL12C.GL_CLAMP_TO_EDGE);
+            if (wantHdr) {
+                allocateBloomTexture(toneTexture, width, height);
+            } else {
+                GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, toneTexture);
+                GL11C.glTexImage2D(GL11C.GL_TEXTURE_2D, 0, GL11C.GL_RGBA8, width, height,
+                        0, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, (java.nio.ByteBuffer) null);
+                GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_MIN_FILTER, GL11C.GL_LINEAR);
+                GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_MAG_FILTER, GL11C.GL_LINEAR);
+                GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_WRAP_S, GL12C.GL_CLAMP_TO_EDGE);
+                GL11C.glTexParameteri(GL11C.GL_TEXTURE_2D, GL11C.GL_TEXTURE_WRAP_T, GL12C.GL_CLAMP_TO_EDGE);
+            }
+            toneHdr = wantHdr;
             toneFbo = GL30C.glGenFramebuffers();
             GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, toneFbo);
             GL30C.glFramebufferTexture2D(GL30C.GL_FRAMEBUFFER, GL30C.GL_COLOR_ATTACHMENT0,
@@ -6980,6 +7040,7 @@ final class VkTerrainRenderer {
         }
         toneWidth = 0;
         toneHeight = 0;
+        toneHdr = false;
     }
 
     private int buildToneProgram() {
@@ -7070,23 +7131,23 @@ final class VkTerrainRenderer {
                         + "    if (uHdr > 0.5) {\n"
                         + "        c = filmic(c * exp2(uExposure));\n"
                         + "    }\n"
-                        // An S curve about the middle grey of the frame. Not a
-                        // film curve: there is no headroom above white in an
-                        // eight bit buffer, so anything that pushed highlights
-                        // up would only be spending detail the frame already
-                        // has. This leaves both ends where they are and steepens
-                        // the middle, which is where a picture's contrast lives.
                         + "    vec3 s = c * c * (3.0 - 2.0 * c);\n"
-                        // Warmth as a rotation of the balance rather than a
-                        // tint added on top: red gains what blue gives up, so
-                        // the average brightness of the frame does not move and
-                        // a warm scene does not read as a brighter one.
-                        + "    vec3 w = vec3(s.r * (1.0 + 0.10 * uWarmth),\n"
-                        + "                  s.g * (1.0 + 0.02 * uWarmth),\n"
-                        + "                  s.b * (1.0 - 0.10 * uWarmth));\n"
-                        // Mixed rather than replaced, so the slider is a real
-                        // amount and zero is the untouched frame to the bit.
-                        + "    vec3 out3 = clamp(mix(c, w, uStrength), 0.0, 1.0);\n"
+                        + "    vec3 graded = mix(c, s, uStrength * 0.75);\n"
+                        + "    if (abs(uWarmth) > 0.001) {\n"
+                        + "        float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));\n"
+                        + "        float warm = max(uWarmth, 0.0);\n"
+                        + "        float cool = max(-uWarmth, 0.0);\n"
+                        + "        float hi = smoothstep(0.15, 0.90, luma);\n"
+                        + "        float lo = 1.0 - smoothstep(0.05, 0.75, luma);\n"
+                        + "        vec3 warmGain = mix(vec3(1.10, 1.02, 0.88), vec3(1.28, 1.08, 0.72), hi);\n"
+                        + "        vec3 coolGain = mix(vec3(0.74, 0.93, 1.22), vec3(0.62, 0.85, 1.38), lo);\n"
+                        + "        vec3 gain = mix(vec3(1.0), warmGain, warm) * mix(vec3(1.0), coolGain, cool);\n"
+                        + "        graded *= gain;\n"
+                        + "        float sat = 1.0 + 0.16 * warm - 0.18 * cool;\n"
+                        + "        float l2 = dot(graded, vec3(0.2126, 0.7152, 0.0722));\n"
+                        + "        graded = mix(vec3(l2), graded, sat);\n"
+                        + "    }\n"
+                        + "    vec3 out3 = clamp(graded, 0.0, 1.0);\n"
                         + "    if (uCvd > 0.5) {\n"
                         + "        out3 = daltonise(out3, uCvd);\n"
                         + "    }\n"
@@ -7149,6 +7210,8 @@ final class VkTerrainRenderer {
         GL11C.glDisable(GL11C.GL_DEPTH_TEST);
         GL11C.glDisable(GL11C.GL_BLEND);
         GL11C.glDepthMask(false);
+        GL11C.glDisable(GL11C.GL_STENCIL_TEST);
+        GL11C.glColorMask(true, true, true, true);
 
         // What glows, taken from the finished frame rather than from this
         // renderer's own picture of the world.
@@ -8884,8 +8947,11 @@ final class VkTerrainRenderer {
      * on using that image for rain, clouds and the hand.
      */
     private void createTranslucentRenderPass(MemoryStack stack) {
-        VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(2, stack);
-        attachments.get(0)
+        // Pass 1 (creatureRenderPass): writes translucentImage, depthImage (RW),
+        // and colorImage (overwriting underlying terrain color/alpha so submerged
+        // entities and post-pass occlusion never bleed plants through skins).
+        VkAttachmentDescription.Buffer creatureAtt = VkAttachmentDescription.calloc(3, stack);
+        creatureAtt.get(0)
                 .format(colourFormat)
                 .samples(VK_SAMPLE_COUNT_1_BIT)
                 .loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR)
@@ -8893,80 +8959,56 @@ final class VkTerrainRenderer {
                 .stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE)
                 .stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE)
                 .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-                .finalLayout(sharedLayout());
-        attachments.get(1)
+                .finalLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        creatureAtt.get(1)
                 .format(depthFormat(stack))
                 .samples(VK_SAMPLE_COUNT_1_BIT)
                 .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
                 .storeOp(VK_ATTACHMENT_STORE_OP_STORE)
                 .stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE)
                 .stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE)
-                // Not what the opaque pass left it in — what OpenGL says it is
-                // handing over, which is a different thing and was the source
-                // of a hang.
-                //
-                // Between the two passes the GL side writes the game's depth
-                // into this image as an attachment and then signals, naming
-                // GL_LAYOUT_DEPTH_STENCIL_ATTACHMENT_EXT. That name is the
-                // whole of the agreement: a layout is how the card has packed
-                // and compressed the pixels, and the two APIs exchange it in
-                // the semaphore operation and nowhere else. Claiming here that
-                // the image arrives as a shader-read texture while OpenGL
-                // states it left as an attachment is not a mismatch of
-                // paperwork — it is reading one compression scheme as another.
                 .initialLayout(depthHandoffLayout())
-                .finalLayout(sharedDepthLayout());
+                .finalLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        creatureAtt.get(2)
+                .format(colourFormat)
+                .samples(VK_SAMPLE_COUNT_1_BIT)
+                .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
+                .storeOp(VK_ATTACHMENT_STORE_OP_STORE)
+                .stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+                .stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE)
+                .initialLayout(sharedLayout())
+                .finalLayout(sharedLayout());
 
-        VkAttachmentReference.Buffer colorRef = VkAttachmentReference.calloc(1, stack);
-        colorRef.get(0).attachment(0).layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        // Writable depth, for creatures. This is the whole of the fix for them:
-        // the layout of a depth attachment is declared per subpass rather than
-        // per pass, so one pass can hold both answers.
-        VkAttachmentReference creatureDepthRef = VkAttachmentReference.calloc(stack)
+        VkAttachmentReference.Buffer creatureColors = VkAttachmentReference.calloc(2, stack);
+        creatureColors.get(0).attachment(0).layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        creatureColors.get(1).attachment(2).layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkAttachmentReference creatureDepth = VkAttachmentReference.calloc(stack)
                 .attachment(1).layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-        // Read-only depth: the test runs, nothing is written.
-        VkAttachmentReference depthRef = VkAttachmentReference.calloc(stack)
-                .attachment(1).layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 
-        // Two subpasses, and the order is the point.
-        //
-        // Subpass 0 draws creatures with depth writes on, so a mob hides the mob
-        // behind it and a head hides the back of its own skull — which the first
-        // attempt at drawing entities could not do at all, and looked exactly
-        // like that. Subpass 1 is everything this pass drew before, unchanged,
-        // with the depth attachment read-only: the water shader samples that
-        // same image for its reflections, and an image cannot be written as an
-        // attachment and read as a texture in one subpass.
-        //
-        // The gain is not only that mobs occlude each other. Water is now tested
-        // against depth that has creatures in it, so a mob under the surface is
-        // under it because it is, rather than because of the order the two were
-        // drawn in; particles stop showing through mobs for the same reason.
-        VkSubpassDescription.Buffer subpasses = VkSubpassDescription.calloc(2, stack);
-        subpasses.get(SUBPASS_CREATURES)
+        VkSubpassDescription.Buffer creatureSubpass = VkSubpassDescription.calloc(1, stack);
+        creatureSubpass.get(0)
                 .pipelineBindPoint(VK_PIPELINE_BIND_POINT_GRAPHICS)
-                .colorAttachmentCount(1)
-                .pColorAttachments(colorRef)
-                .pDepthStencilAttachment(creatureDepthRef);
-        subpasses.get(SUBPASS_TRANSLUCENT)
-                .pipelineBindPoint(VK_PIPELINE_BIND_POINT_GRAPHICS)
-                .colorAttachmentCount(1)
-                .pColorAttachments(colorRef)
-                .pDepthStencilAttachment(depthRef);
+                .colorAttachmentCount(2)
+                .pColorAttachments(creatureColors)
+                .pDepthStencilAttachment(creatureDepth);
 
-        // What the second subpass has to wait for, spelled out twice because it
-        // reads the same image two different ways: as a depth attachment it
-        // tests against, and as a texture the water shader samples. The colour
-        // attachment is in here as well — subpass 0 blends creatures into it and
-        // subpass 1 blends over them, and blending is a read as much as a write.
-        //
-        // Not BY_REGION: the reflection march walks across the screen, so a
-        // fragment of water reads depth at pixels other than its own, and a
-        // by-region promise would be a lie the driver is entitled to believe.
-        VkSubpassDependency.Buffer dependency = VkSubpassDependency.calloc(1, stack);
-        dependency.get(0)
-                .srcSubpass(SUBPASS_CREATURES)
-                .dstSubpass(SUBPASS_TRANSLUCENT)
+        VkSubpassDependency.Buffer creatureDeps = VkSubpassDependency.calloc(2, stack);
+        creatureDeps.get(0)
+                .srcSubpass(VK_SUBPASS_EXTERNAL)
+                .dstSubpass(0)
+                .srcStageMask(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                        | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                        | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                .srcAccessMask(0)
+                .dstStageMask(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                        | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                .dstAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                        | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                        | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                        | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        creatureDeps.get(1)
+                .srcSubpass(0)
+                .dstSubpass(VK_SUBPASS_EXTERNAL)
                 .srcStageMask(VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                         | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
                 .dstStageMask(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
@@ -8979,12 +9021,71 @@ final class VkTerrainRenderer {
                         | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
                         | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
+        VkRenderPassCreateInfo creatureRp = VkRenderPassCreateInfo.calloc(stack)
+                .sType(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)
+                .pAttachments(creatureAtt)
+                .pSubpasses(creatureSubpass)
+                .pDependencies(creatureDeps);
+        LongBuffer pRenderPass = stack.mallocLong(1);
+        check(vkCreateRenderPass(device(), creatureRp, null, pRenderPass),
+                "vkCreateRenderPass(creature)");
+        creatureRenderPass = pRenderPass.get(0);
+
+        // Pass 2 (translucentRenderPass): particles, weather and translucent water/glass
+        // blend over translucentImage while sampling colorImage and depthImage read-only.
+        VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(2, stack);
+        attachments.get(0)
+                .format(colourFormat)
+                .samples(VK_SAMPLE_COUNT_1_BIT)
+                .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
+                .storeOp(VK_ATTACHMENT_STORE_OP_STORE)
+                .stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+                .stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE)
+                .initialLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                .finalLayout(sharedLayout());
+        attachments.get(1)
+                .format(depthFormat(stack))
+                .samples(VK_SAMPLE_COUNT_1_BIT)
+                .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
+                .storeOp(VK_ATTACHMENT_STORE_OP_STORE)
+                .stencilLoadOp(VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+                .stencilStoreOp(VK_ATTACHMENT_STORE_OP_DONT_CARE)
+                .initialLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+                .finalLayout(sharedDepthLayout());
+
+        VkAttachmentReference.Buffer colorRef = VkAttachmentReference.calloc(1, stack);
+        colorRef.get(0).attachment(0).layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkAttachmentReference depthRef = VkAttachmentReference.calloc(stack)
+                .attachment(1).layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+
+        VkSubpassDescription.Buffer subpasses = VkSubpassDescription.calloc(1, stack);
+        subpasses.get(0)
+                .pipelineBindPoint(VK_PIPELINE_BIND_POINT_GRAPHICS)
+                .colorAttachmentCount(1)
+                .pColorAttachments(colorRef)
+                .pDepthStencilAttachment(depthRef);
+
+        VkSubpassDependency.Buffer dependency = VkSubpassDependency.calloc(1, stack);
+        dependency.get(0)
+                .srcSubpass(VK_SUBPASS_EXTERNAL)
+                .dstSubpass(0)
+                .srcStageMask(VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                        | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                .srcAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                        | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+                .dstStageMask(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                        | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                        | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                .dstAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                        | VK_ACCESS_SHADER_READ_BIT
+                        | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                        | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+
         VkRenderPassCreateInfo rpInfo = VkRenderPassCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)
                 .pAttachments(attachments)
                 .pSubpasses(subpasses)
                 .pDependencies(dependency);
-        LongBuffer pRenderPass = stack.mallocLong(1);
         check(vkCreateRenderPass(device(), rpInfo, null, pRenderPass),
                 "vkCreateRenderPass(translucent)");
         translucentRenderPass = pRenderPass.get(0);
@@ -9269,6 +9370,7 @@ final class VkTerrainRenderer {
 
         long vertModule = createShaderModule(stack, "vulkanmodnext/shaders/sprite.vert.spv");
         long fragModule = createShaderModule(stack, "vulkanmodnext/shaders/sprite.frag.spv");
+        long fragCreatureModule = createShaderModule(stack, "vulkanmodnext/shaders/sprite_creature.frag.spv");
         ByteBuffer entryPoint = stack.UTF8("main");
 
         VkVertexInputBindingDescription.Buffer vertexBinding =
@@ -9423,27 +9525,47 @@ final class VkTerrainRenderer {
                         .depthTestEnable(true)
                         .depthWriteEnable(true)
                         .depthCompareOp(VK_COMPARE_OP_LESS_OR_EQUAL);
+        VkPipelineShaderStageCreateInfo.Buffer creatureStages =
+                VkPipelineShaderStageCreateInfo.calloc(2, stack);
+        creatureStages.get(0)
+                .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
+                .stage(VK_SHADER_STAGE_VERTEX_BIT).module(vertModule).pName(entryPoint);
+        creatureStages.get(1)
+                .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
+                .stage(VK_SHADER_STAGE_FRAGMENT_BIT).module(fragCreatureModule).pName(entryPoint);
+        VkPipelineColorBlendAttachmentState.Buffer creatureBlendAtt =
+                VkPipelineColorBlendAttachmentState.calloc(2, stack);
+        creatureBlendAtt.get(0)
+                .blendEnable(false)
+                .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                        | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
+        creatureBlendAtt.get(1)
+                .blendEnable(false)
+                .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                        | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
+        VkPipelineColorBlendStateCreateInfo creatureBlend =
+                VkPipelineColorBlendStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO)
+                        .pAttachments(creatureBlendAtt);
         pipelineInfo.get(0)
+                .pStages(creatureStages)
                 .pDepthStencilState(creatureDepth)
+                .pColorBlendState(creatureBlend)
+                .renderPass(creatureRenderPass)
                 .subpass(SUBPASS_CREATURES);
         check(vkCreateGraphicsPipelines(device(), pipelineCacheHandle, pipelineInfo, null, pPipeline),
                 "vkCreateGraphicsPipelines(creature)");
         creaturePipeline = pPipeline.get(0);
 
-        // And the shimmer over enchanted armour, which is the same geometry a
-        // third and fourth time with the texture coordinates slid across it.
-        //
-        // Added to what is already there and weighted by its own colour, which
-        // is the game's own SRC_COLOR/ONE — the pattern brightens where it is
-        // bright and leaves the skin alone where it is dark. Alpha is left
-        // exactly as it was: this target is composited over the game's frame by
-        // its alpha, and a glint that raised it would take a bite out of the
-        // world behind the creature instead of lying on top of it.
-        //
-        // Depth tested and not written, so it can only appear where the skin it
-        // belongs to already is. That is also why the batches are ordered so
-        // that skins go first.
-        blendAttachment.get(0)
+        creatureBlendAtt.get(0)
+                .blendEnable(true)
+                .srcColorBlendFactor(VK_BLEND_FACTOR_SRC_COLOR)
+                .dstColorBlendFactor(VK_BLEND_FACTOR_ONE)
+                .colorBlendOp(VK_BLEND_OP_ADD)
+                .srcAlphaBlendFactor(VK_BLEND_FACTOR_ZERO)
+                .dstAlphaBlendFactor(VK_BLEND_FACTOR_ONE)
+                .alphaBlendOp(VK_BLEND_OP_ADD);
+        creatureBlendAtt.get(1)
                 .blendEnable(true)
                 .srcColorBlendFactor(VK_BLEND_FACTOR_SRC_COLOR)
                 .dstColorBlendFactor(VK_BLEND_FACTOR_ONE)
@@ -9464,6 +9586,7 @@ final class VkTerrainRenderer {
 
         vkDestroyShaderModule(device(), vertModule, null);
         vkDestroyShaderModule(device(), fragModule, null);
+        vkDestroyShaderModule(device(), fragCreatureModule, null);
     }
 
     private void createCompositeProgram() {
@@ -9587,16 +9710,16 @@ final class VkTerrainRenderer {
         // The fog colour, taken down towards a night sky rather than towards
         // black: a zenith that goes grey reads as haze, and haze is the one
         // thing the horizon already has.
+        float warm = Math.max(toneWarmth, 0.0f);
+        float cool = Math.max(-toneWarmth, 0.0f);
         GL20C.glUniform3f(skyGradientTopUniform,
-                fogState[0] * 0.42f, fogState[1] * 0.46f, fogState[2] * 0.62f);
-        // And up towards warm where the sky meets the sun. Built from the same
-        // fog colour so that it stays this world's sky rather than a colour
-        // this mod picked: in the Nether, or under a mod's own sky, it leans
-        // whatever is already there.
+                fogState[0] * (0.42f + 0.04f * warm - 0.06f * cool),
+                fogState[1] * (0.46f + 0.01f * warm - 0.02f * cool),
+                fogState[2] * (0.62f - 0.10f * warm + 0.08f * cool));
         GL20C.glUniform3f(skyGradientGlowUniform,
-                Math.min(fogState[0] * 1.35f, 1.0f),
-                Math.min(fogState[1] * 1.12f, 1.0f),
-                Math.min(fogState[2] * 0.86f, 1.0f));
+                Math.min(fogState[0] * (1.35f + 0.22f * warm - 0.30f * cool), 1.0f),
+                Math.min(fogState[1] * (1.12f + 0.06f * warm - 0.04f * cool), 1.0f),
+                Math.min(fogState[2] * (0.86f - 0.22f * warm + 0.32f * cool), 1.0f));
         GL20C.glUniform1f(skyGradientStrengthUniform, skyGradient);
         GL13C.glActiveTexture(GL13C.GL_TEXTURE1);
         GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, glDepthTexture);
@@ -9636,10 +9759,16 @@ final class VkTerrainRenderer {
                 + "void main() { gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0); }\n";
         String fragSrc = "#version 120\n"
                 + "uniform sampler2D uColor;\n"
+                + "uniform sampler2D uDepth;\n"
                 + "uniform vec2 uInvSize;\n"
+                + "uniform float uWriteDepth;\n"
                 + "void main() {\n"
-                + "    vec4 c = texture2D(uColor, gl_FragCoord.xy * uInvSize);\n"
+                + "    vec2 uv = gl_FragCoord.xy * uInvSize;\n"
+                + "    vec4 c = texture2D(uColor, uv);\n"
                 + "    if (c.a < 0.004) discard;\n"
+                + "    if (uWriteDepth > 0.5) {\n"
+                + "        gl_FragDepth = texture2D(uDepth, uv).r;\n"
+                + "    }\n"
                 + "    gl_FragColor = c;\n"
                 + "}\n";
         int vert = compileGlShader(GL20C.GL_VERTEX_SHADER, vertSrc);
@@ -9657,7 +9786,12 @@ final class VkTerrainRenderer {
         int prev = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
         GL20C.glUseProgram(program);
         GL20C.glUniform1i(GL20C.glGetUniformLocation(program, "uColor"), 0);
+        translucentDepthUniform = GL20C.glGetUniformLocation(program, "uDepth");
+        if (translucentDepthUniform != -1) {
+            GL20C.glUniform1i(translucentDepthUniform, 1);
+        }
         translucentInvSizeUniform = GL20C.glGetUniformLocation(program, "uInvSize");
+        translucentWriteDepthUniform = GL20C.glGetUniformLocation(program, "uWriteDepth");
         GL20C.glUseProgram(prev);
         return program;
     }
@@ -9787,21 +9921,27 @@ final class VkTerrainRenderer {
                         + "uniform sampler2D uAo;\n"
                         + "uniform float uAo_on;\n"
                         + "uniform vec2 uInvSize;\n"
+                        + "vec4 bloomTap(vec2 p, vec2 shade) {\n"
+                        + "    vec4 t = texture2D(uSource, p);\n"
+                        + "    bool emissive = t.a > 0.5;\n"
+                        + "    bool isPlant = !emissive && t.a > 0.25;\n"
+                        + "    float sky = emissive ? 1.0 : clamp((isPlant ? t.a - 0.255 : t.a) / 0.24, 0.0, 1.0);\n"
+                        + "    float occ = isPlant ? mix(1.0, shade.r, 0.15) : shade.r;\n"
+                        + "    float sunSh = isPlant ? shade.g * 0.25 : shade.g;\n"
+                        + "    t.rgb *= emissive ? 1.0 : mix(1.0, occ * (1.0 - sunSh * sky), uAo_on);\n"
+                        + "    float mask = emissive ? clamp((t.a - 0.504) / 0.496, 0.0, 1.0) : 0.0;\n"
+                        + "    return vec4(t.rgb, mask);\n"
+                        + "}\n"
                         + "void main() {\n"
                         + "    vec2 uv = gl_FragCoord.xy * uInvSize;\n"
                         + "    vec2 h = uInvSize * 0.25;\n"
-                        // Averaged for the same reason as the extract: the
-                        // Vulkan target is filtered nearest as well.
-                        + "    vec4 c = 0.25 * (texture2D(uSource, uv + vec2( h.x,  h.y))\n"
-                        + "                  + texture2D(uSource, uv + vec2(-h.x,  h.y))\n"
-                        + "                  + texture2D(uSource, uv + vec2( h.x, -h.y))\n"
-                        + "                  + texture2D(uSource, uv + vec2(-h.x, -h.y)));\n"
-                        // Colour and mask together in one texture: the colour
-                        // to recognise the terrain again in the finished frame,
-                        // the mask to say which of it is a light.
                         + "    vec2 shade = texture2D(uAo, uv).rg;\n"
-                        + "    c.rgb *= mix(1.0, shade.r * (1.0 - shade.g), uAo_on);\n"
-                        + "    gl_FragColor = vec4(c.rgb, clamp((c.a - 0.5) * 2.0, 0.0, 1.0));\n"
+                        // Decode each 2x2 texel before averaging so a single distant
+                        // torch texel is not diluted below the emissive threshold.
+                        + "    gl_FragColor = 0.25 * (bloomTap(uv + vec2( h.x,  h.y), shade)\n"
+                        + "                         + bloomTap(uv + vec2(-h.x,  h.y), shade)\n"
+                        + "                         + bloomTap(uv + vec2( h.x, -h.y), shade)\n"
+                        + "                         + bloomTap(uv + vec2(-h.x, -h.y), shade));\n"
                         + "}\n");
         bloomMaskInvSize = GL20C.glGetUniformLocation(bloomMaskProgram, "uInvSize");
         bloomMaskAoUniform = GL20C.glGetUniformLocation(bloomMaskProgram, "uAo_on");
@@ -9888,18 +10028,14 @@ final class VkTerrainRenderer {
                 // lit by a torch, which the traced shadow is careful never to
                 // do; with it the two agree.
                 + "    vec2 shade = texture2D(uAo, uv).rg;\n"
-                + "    float sky = c.a > 0.5 ? 1.0 : clamp(c.a / 0.49, 0.0, 1.0);\n"
-                + "    float ao = mix(1.0, shade.r * (1.0 - shade.g * sky), uAo_on);\n"
-                // On its own, as flat grey, when asked for. Vanilla darkens the
-                // corners of its own blocks and darkens a face by which way it
-                // points, so a dark seam in a lit room is not evidence of
-                // anything until those two are out of the picture. This takes
-                // them out: what is left on screen is this effect and nothing
-                // else, and a defect either survives that or was never here.
-                // The diagnostic shows the occlusion by itself, not the
-                // occlusion times the shadow: it exists to answer one question
-                // and a view that answers two answers neither.
-                + "    c.rgb = mix(c.rgb * ao, vec3(shade.r), uAo_only);\n"
+                + "    bool emissive = c.a > 0.5;\n"
+                + "    bool isPlant = !emissive && c.a > 0.25;\n"
+                + "    float sky = emissive ? 1.0\n"
+                + "            : clamp((isPlant ? c.a - 0.255 : c.a) / 0.24, 0.0, 1.0);\n"
+                + "    float occ = isPlant ? mix(1.0, shade.r, 0.15) : shade.r;\n"
+                + "    float sunSh = isPlant ? shade.g * 0.25 : shade.g;\n"
+                + "    float ao = emissive ? 1.0 : mix(1.0, occ * (1.0 - sunSh * sky), uAo_on);\n"
+                + "    c.rgb = mix(c.rgb * ao, vec3(occ), uAo_only);\n"
                 // Where this pixel was a frame ago, as a colour.
                 //
                 // Direction is the hue and speed is the brightness, which is
@@ -10039,6 +10175,12 @@ final class VkTerrainRenderer {
             LongBuffer pFb = stack.mallocLong(1);
             check(vkCreateFramebuffer(device(), fbInfo, null, pFb), "vkCreateFramebuffer(terrain)");
             framebuffer = pFb.get(0);
+
+            fbInfo.renderPass(creatureRenderPass)
+                    .pAttachments(stack.longs(translucentView, depthView, colorView));
+            check(vkCreateFramebuffer(device(), fbInfo, null, pFb),
+                    "vkCreateFramebuffer(creature)");
+            creatureFramebuffer = pFb.get(0);
 
             // Same depth image, so the translucent layer is hidden by opaque
             // terrain in front of it without any work of its own.
@@ -11123,6 +11265,10 @@ final class VkTerrainRenderer {
             GL11C.glFinish();
         }
         vkDestroyFramebuffer(device(), framebuffer, null);
+        if (creatureFramebuffer != 0) {
+            vkDestroyFramebuffer(device(), creatureFramebuffer, null);
+            creatureFramebuffer = 0;
+        }
         if (translucentFramebuffer != 0) {
             vkDestroyFramebuffer(device(), translucentFramebuffer, null);
             vkDestroyImageView(device(), translucentView, null);
@@ -11210,6 +11356,10 @@ final class VkTerrainRenderer {
         pipelineCache.destroy(device());
         pipelineCacheHandle = VK_NULL_HANDLE;
         vkDestroyPipelineLayout(device(), pipelineLayout, null);
+        if (creatureRenderPass != 0) {
+            vkDestroyRenderPass(device(), creatureRenderPass, null);
+            creatureRenderPass = 0;
+        }
         if (translucentRenderPass != 0) {
             vkDestroyRenderPass(device(), translucentRenderPass, null);
             translucentRenderPass = 0;
@@ -11263,6 +11413,10 @@ final class VkTerrainRenderer {
 
     private int findMemoryType(MemoryStack stack, int typeBits, int properties) {
         int type = findMemoryTypeOrNone(stack, typeBits, properties);
+        if (type < 0 && (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            type = findMemoryTypeOrNone(stack, typeBits,
+                    properties & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        }
         if (type < 0) {
             throw new IllegalStateException("No suitable memory type");
         }

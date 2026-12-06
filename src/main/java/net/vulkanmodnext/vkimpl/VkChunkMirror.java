@@ -1044,6 +1044,7 @@ final class VkChunkMirror {
         int size = VertexLayout.packedSize(sourceSize);
         Entry entry = entries.get(slot);
         if (entry != null && entry.capacity < size) {
+            totalBytes -= entry.size;
             retired.add(new Retired(entry, frameStamp));
             entries.remove(slot);
             entry = null;
@@ -1079,6 +1080,7 @@ final class VkChunkMirror {
             // vertices. The exception is a range used for the first time, where
             // "already there" is whatever chunk had it last.
             boolean materials = materialBuffer != 0 && vertexCount > 0
+                    && (entry.offset / VertexLayout.stride() + vertexCount) <= materialCapacity
                     && (freshRange || hasStagedMaterials(slot));
             // Before taking the staged copy: growing the ring reallocates the
             // memory it points into, and discards the staged records with it.
@@ -1185,8 +1187,15 @@ final class VkChunkMirror {
         if (!uploadsRecording) {
             return;
         }
-        emitPendingCopies();
+        boolean hasCopies = pendingCopyCount != 0 || pendingMaterialCopyCount != 0;
         try (MemoryStack stack = stackPush()) {
+            if (hasCopies) {
+                // Previous frames submitted earlier on this queue may still be
+                // fetching vertex/material data from offsets reused in place.
+                vkCmdPipelineBarrier(uploadCommandBuffer, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, null);
+            }
+            emitPendingCopies();
             VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
             barrier.get(0)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
@@ -1275,6 +1284,7 @@ final class VkChunkMirror {
         for (int slot = 0; slot < table.length; slot++) {
             Entry entry = table[slot];
             if (entry != null && entry.offset + entry.capacity > limit) {
+                totalBytes -= entry.size;
                 entries.remove(slot);
                 dropped++;
             }
@@ -1423,6 +1433,8 @@ final class VkChunkMirror {
         entries.clear();
         totalBytes = 0;
         largestEntrySize = 0;
+        geometryFull = false;
+        geometryFullSaid = false;
         if (geometryBuffer != 0) {
             vkDestroyBuffer(device(), geometryBuffer, null);
             vkFreeMemory(device(), geometryMemory, null);
@@ -1791,28 +1803,39 @@ final class VkChunkMirror {
      * hardware. The game side sets the property; the renderer lives in its own
      * classloader and cannot reach VulkanConfig directly.
      */
+    private boolean explicitBudget;
+
+    static long computeBudgetMiB(long configuredMiB, long vramMiB) {
+        if (configuredMiB > 0) {
+            return Math.max(64L, configuredMiB);
+        }
+        return vramMiB > 0 ? Math.max(256L, Math.min(2048L, vramMiB / 4L)) : 512L;
+    }
+
+    static long computeInitialMiB(long budgetMiB) {
+        return Math.max(64L, budgetMiB / 4L);
+    }
+
     private void resolveBudget() {
         if (geometryBudget != 0) {
             return;
         }
-        long budgetMiB = 0;
+        long configuredMiB = 0;
         try {
-            budgetMiB = Long.parseLong(System.getProperty("vulkanmodnext.geometryBudget", "0"));
+            configuredMiB = Long.parseLong(System.getProperty("vulkanmodnext.geometryBudget", "0"));
         } catch (NumberFormatException ignored) {
             // Left on automatic.
         }
-        if (budgetMiB <= 0) {
-            // A quarter of the card, bounded: below 256 MiB the buffer would
-            // regrow constantly, and past 2 GiB there is nothing left to win.
-            long vram = ctx.vramMegabytes();
-            budgetMiB = vram > 0 ? Math.max(256L, Math.min(2048L, vram / 4L)) : 512L;
-        }
+        explicitBudget = configuredMiB > 0;
+        long vram = ctx.vramMegabytes();
+        long budgetMiB = computeBudgetMiB(configuredMiB, vram);
         geometryBudget = budgetMiB * 1024L * 1024L;
         // Start at a quarter of the budget: enough to cover a normal render
         // distance without a single regrowth, without reserving it all upfront.
-        initialGeometryCapacity = Math.max(64L * 1024L * 1024L, geometryBudget / 4L);
-        LOGGER.info("Geometry budget {} MiB (initial buffer {} MiB, GPU reports {} MiB device-local)",
-                budgetMiB, initialGeometryCapacity / (1024 * 1024), ctx.vramMegabytes());
+        initialGeometryCapacity = computeInitialMiB(budgetMiB) * 1024L * 1024L;
+        LOGGER.info("Geometry budget {} MiB{} (initial buffer {} MiB, GPU reports {} MiB device-local)",
+                budgetMiB, explicitBudget ? " (hard cap)" : "",
+                initialGeometryCapacity / (1024 * 1024), vram);
     }
 
     /**
@@ -1849,6 +1872,8 @@ final class VkChunkMirror {
      */
     private boolean geometryFull;
     private boolean geometryFullSaid;
+    private boolean materialFull;
+    private boolean materialFullSaid;
 
     /**
      * Pretend the card is out of memory, with {@code -Dvulkanmodnext.failGrowth=true}.
@@ -1879,12 +1904,36 @@ final class VkChunkMirror {
         long oldUsed = nextGeometryOffset;
         long oldCapacity = geometryCapacity;
         resolveBudget();
+        if (explicitBudget && required > geometryBudget && geometryCapacity >= geometryBudget) {
+            geometryFull = true;
+            if (!geometryFullSaid) {
+                geometryFullSaid = true;
+                LOGGER.warn("Chunk geometry reached configured VRAM budget ({} MiB); remaining chunks"
+                        + " will not be uploaded.", geometryBudget / (1024L * 1024L));
+            }
+            return;
+        }
         long capacity = geometryCapacity == 0 ? initialGeometryCapacity : geometryCapacity;
         long step = Math.max(64L * 1024L * 1024L, geometryBudget / 8L);
         while (capacity < required) {
-            // Double while there is budget left, then creep, so a small card
-            // does not jump from 2 to 4 GiB to hold one chunk over the line.
-            capacity = capacity < geometryBudget ? capacity * 2 : capacity + step;
+            if (explicitBudget) {
+                long next = Math.min(geometryBudget, capacity * 2);
+                if (next <= capacity) {
+                    break;
+                }
+                capacity = next;
+            } else {
+                // Double while there is budget left, then creep, so a small card
+                // does not jump from 2 to 4 GiB to hold one chunk over the line.
+                capacity = capacity < geometryBudget ? capacity * 2 : capacity + step;
+            }
+        }
+        if (explicitBudget && capacity < required) {
+            if (geometryBuffer != 0 && geometryCapacity >= geometryBudget) {
+                geometryFull = true;
+                return;
+            }
+            capacity = geometryBudget;
         }
         try (MemoryStack stack = stackPush()) {
             VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
@@ -2035,7 +2084,7 @@ final class VkChunkMirror {
         // vkCmdFillBuffer works in whole words, and a buffer sized to a
         // multiple of four is the simplest way to be allowed to fill all of it.
         required = (required + 3L) & ~3L;
-        if (materialBuffer != 0 && required <= materialCapacity) {
+        if ((materialBuffer != 0 && required <= materialCapacity) || materialFull) {
             return;
         }
         if (uploadsRecording) {
@@ -2051,8 +2100,7 @@ final class VkChunkMirror {
         // an older geometry capacity — so after the geometry has grown and the
         // materials have not yet, the first number is past the end of the
         // second. Copying that much reads off the end of a buffer on the card.
-        long keep = oldBuffer == 0 ? 0L : (nextGeometryOffset / VertexLayout.stride()) & ~3L;
-        keep = Math.min(keep, materialCapacity);
+        long keep = oldBuffer == 0 ? 0L : Math.min(nextGeometryOffset / VertexLayout.stride(), materialCapacity);
         try (MemoryStack stack = stackPush()) {
             VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
@@ -2062,19 +2110,42 @@ final class VkChunkMirror {
                     .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
             LongBuffer pBuffer = stack.mallocLong(1);
             check(vkCreateBuffer(device(), info, null, pBuffer), "vkCreateBuffer(chunk materials)");
-            materialBuffer = pBuffer.get(0);
-            VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
-            vkGetBufferMemoryRequirements(device(), materialBuffer, req);
-            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
-                    .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                    .allocationSize(req.size())
-                    .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
-                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
-            LongBuffer pMemory = stack.mallocLong(1);
-            check(vkAllocateMemory(device(), alloc, null, pMemory), "vkAllocateMemory(chunk materials)");
-            materialMemory = pMemory.get(0);
-            check(vkBindBufferMemory(device(), materialBuffer, materialMemory, 0),
-                    "vkBindBufferMemory(chunk materials)");
+            long grown = pBuffer.get(0);
+            long grownMemory = 0L;
+            try {
+                VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
+                vkGetBufferMemoryRequirements(device(), grown, req);
+                VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+                        .allocationSize(req.size())
+                        .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                LongBuffer pMemory = stack.mallocLong(1);
+                int allocated = vkAllocateMemory(device(), alloc, null, pMemory);
+                if (allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY
+                        || allocated == VK_ERROR_OUT_OF_HOST_MEMORY) {
+                    vkDestroyBuffer(device(), grown, null);
+                    materialFull = true;
+                    if (!materialFullSaid) {
+                        materialFullSaid = true;
+                        LOGGER.warn("Unable to allocate {} KiB for chunk material buffer; staying at {} KiB",
+                                required / 1024L, materialCapacity / 1024L);
+                    }
+                    return;
+                }
+                check(allocated, "vkAllocateMemory(chunk materials)");
+                grownMemory = pMemory.get(0);
+                check(vkBindBufferMemory(device(), grown, grownMemory, 0),
+                        "vkBindBufferMemory(chunk materials)");
+            } catch (Throwable t) {
+                if (grownMemory != 0L) {
+                    vkFreeMemory(device(), grownMemory, null);
+                }
+                vkDestroyBuffer(device(), grown, null);
+                throw t;
+            }
+            materialBuffer = grown;
+            materialMemory = grownMemory;
         }
         materialCapacity = required;
         beginUploads();
@@ -2113,6 +2184,15 @@ final class VkChunkMirror {
             if ((typeBits & (1 << i)) != 0
                     && (memProps.memoryTypes(i).propertyFlags() & properties) == properties) {
                 return i;
+            }
+        }
+        if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            int fallback = properties & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            for (int i = 0; i < memProps.memoryTypeCount(); i++) {
+                if ((typeBits & (1 << i)) != 0
+                        && (memProps.memoryTypes(i).propertyFlags() & fallback) == fallback) {
+                    return i;
+                }
             }
         }
         throw new IllegalStateException("No suitable memory type");

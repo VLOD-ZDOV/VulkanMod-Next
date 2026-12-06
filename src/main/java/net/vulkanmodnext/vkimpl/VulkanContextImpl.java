@@ -947,6 +947,14 @@ public final class VulkanContextImpl implements VulkanBridge {
     }
 
     @Override
+    public synchronized void updateViewMatrices(float[] modelView, float[] projection) {
+        if (!initialized || !interopCapable) {
+            return;
+        }
+        terrainRenderer().setViewMatrices(modelView, projection);
+    }
+
+    @Override
     public void noteChunkLayer(int slot, boolean translucent) {
         // Not synchronized and deliberately so: this runs on the chunk builder
         // threads, once per upload, ahead of geometry that is copied without
@@ -1395,11 +1403,34 @@ public final class VulkanContextImpl implements VulkanBridge {
     public synchronized boolean submitSprites(java.nio.ByteBuffer vertices, int vertexCount,
                                               int spriteSlot, float alphaCutoff, int overlay,
                                               boolean glint) {
+        return submitSprites(vertices, vertexCount, spriteSlot, alphaCutoff, overlay, glint, false);
+    }
+
+    @Override
+    public synchronized boolean submitSprites(java.nio.ByteBuffer vertices, int vertexCount,
+                                              int spriteSlot, float alphaCutoff, int overlay,
+                                              boolean glint, boolean shadowOnly) {
         if (!initialized || !interopCapable || terrainRenderer == null) {
             return false;
         }
         return terrainRenderer.submitSprites(vertices, vertexCount, spriteSlot, alphaCutoff,
-                overlay, glint);
+                overlay, glint, shadowOnly);
+    }
+
+    @Override
+    public synchronized void onWorldUnload() {
+        if (!initialized) {
+            return;
+        }
+        if (device != null && !VkTerrainRenderer.cardStoppedAnswering) {
+            vkDeviceWaitIdle(device);
+        }
+        if (chunkMirror != null) {
+            chunkMirror.flushRetired(Long.MAX_VALUE);
+        }
+        if (terrainRenderer != null) {
+            terrainRenderer.onWorldUnload();
+        }
     }
 
     @Override

@@ -539,6 +539,15 @@ final class VkInteropRenderer {
                 return i;
             }
         }
+        if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            int fallback = properties & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            for (int i = 0; i < memProps.memoryTypeCount(); i++) {
+                if ((typeBits & (1 << i)) != 0
+                        && (memProps.memoryTypes(i).propertyFlags() & fallback) == fallback) {
+                    return i;
+                }
+            }
+        }
         throw new IllegalStateException("No suitable memory type (flags 0x" + Integer.toHexString(properties) + ")");
     }
 

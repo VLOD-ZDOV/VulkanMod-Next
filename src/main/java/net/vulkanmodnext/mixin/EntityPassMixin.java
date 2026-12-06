@@ -1,5 +1,6 @@
 package net.vulkanmodnext.mixin;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderGlobal;
 import net.vulkanmodnext.client.EntityCapture;
 import net.vulkanmodnext.client.EntityGeometry;
@@ -55,6 +56,7 @@ public abstract class EntityPassMixin {
         if (secondPass()) {
             return;
         }
+        EntityGeometry.captureFirstPersonShadow(Minecraft.getMinecraft(), viewer, partialTicks);
         EntityCapture.disarm();
         EntityGeometry.flushToBridge();
         // And stand down until the next frame's first pass: without this the

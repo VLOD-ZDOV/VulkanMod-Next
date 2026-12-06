@@ -425,6 +425,7 @@ final class VkRayTracing {
         // vertices that turned out not to be contiguous, and a full structure
         // budget. In all three the mob would otherwise stand on nothing at all.
         creaturesInStructure = creatures;
+        Blas creatureBlas = creatures ? creatureRing[(int) (frameIndex & (CREATURE_RING_SIZE - 1))] : null;
         if (creatures) {
             creatureBlas.x = creatureShiftX;
             creatureBlas.y = creatureShiftY;
@@ -444,10 +445,10 @@ final class VkRayTracing {
         try (MemoryStack stack = stackPush()) {
             beginCommands(stack);
             for (Blas blas : toBuild) {
-                buildOne(stack, blas, geometryAddress);
+                buildOne(stack, blas, geometryAddress, false);
             }
             if (creatures) {
-                buildOne(stack, creatureBlas, creatureAddress);
+                buildOne(stack, creatureBlas, creatureAddress, true);
             }
             int instances = writeInstances(stack);
             // Rebuilt even when empty once this slot has a structure: left
@@ -499,7 +500,7 @@ final class VkRayTracing {
      */
     private static final int KEEP_FRAMES = 300;
 
-    private void buildOne(MemoryStack stack, Blas blas, long geometryAddress) {
+    private void buildOne(MemoryStack stack, Blas blas, long geometryAddress, boolean reuseCapacity) {
         int stride = blas.packed ? VertexLayout.COMPACT_STRIDE : VERTEX_STRIDE;
         int vertexCount = blas.sourceSize / stride;
         int triangles = vertexCount / 4 * 2;
@@ -554,13 +555,16 @@ final class VkRayTracing {
                 KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                 buildInfo.get(0), stack.ints(triangles), sizes);
 
-        // A fresh structure every time, and the old one retired rather than
-        // rewritten. Building into a structure a previous frame is still
-        // tracing through is the same hazard as rewriting the top level, and it
-        // has the same ending — the difference is only that a chunk changes far
-        // less often than a frame passes.
-        retire(blas, buildFrameIndex);
-        createBlas(stack, blas, sizes.accelerationStructureSize());
+        // Chunk BLASes always build into a fresh handle and retire the previous
+        // one. Creature BLASes cycle through a 4-frame ring and rebuild in place
+        // when capacity suffices, avoiding per-frame vkAllocateMemory churn.
+        if (!reuseCapacity || blas.structure == 0 || blas.bytes < sizes.accelerationStructureSize()) {
+            retire(blas, buildFrameIndex);
+            long allocSize = reuseCapacity
+                    ? ((sizes.accelerationStructureSize() + (sizes.accelerationStructureSize() >> 1) + 255L) & ~255L)
+                    : sizes.accelerationStructureSize();
+            createBlas(stack, blas, allocSize);
+        }
         ensureScratch(sizes.buildScratchSize());
 
         buildInfo.get(0)
@@ -963,6 +967,15 @@ final class VkRayTracing {
                 return i;
             }
         }
+        if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            int fallback = properties & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            for (int i = 0; i < memProps.memoryTypeCount(); i++) {
+                if ((typeBits & (1 << i)) != 0
+                        && (memProps.memoryTypes(i).propertyFlags() & fallback) == fallback) {
+                    return i;
+                }
+            }
+        }
         throw new IllegalStateException("No memory type for ray tracing buffer");
     }
 
@@ -993,11 +1006,17 @@ final class VkRayTracing {
      * structure the sun casts a real one, shaped like the animal, from the same
      * ray the terrain already uses. Nothing in the shader changes.
      */
+    private static final int CREATURE_RING_SIZE = 4;
     private long creatureAddress;
     private long creatureOffset;
     private int creatureVertices;
     private volatile boolean creaturesInStructure;
-    private final Blas creatureBlas = new Blas();
+    private final Blas[] creatureRing = new Blas[CREATURE_RING_SIZE];
+    {
+        for (int i = 0; i < CREATURE_RING_SIZE; i++) {
+            creatureRing[i] = new Blas();
+        }
+    }
 
     /** Whether this frame's build actually put the creatures in a structure. */
     boolean creaturesInStructure() {
@@ -1228,6 +1247,28 @@ final class VkRayTracing {
     /** Said once, because it repeats every frame for as long as the entry stays. */
     private boolean outOfBoundsWarned;
 
+    void clearWorld() {
+        if (!ready) {
+            return;
+        }
+        waitForPreviousBuild();
+        for (Blas blas : structures.values()) {
+            destroyBlas(blas);
+        }
+        structures.clear();
+        for (int i = 0; i < CREATURE_RING_SIZE; i++) {
+            destroyBlas(creatureRing[i]);
+        }
+        releaseRetiredScratch();
+        releaseRetired(Long.MAX_VALUE);
+        live.clear();
+        destroyTopLevel();
+        creaturesInStructure = false;
+        creatureVertices = 0;
+        lastInstances = 0;
+        lastBuilt = 0;
+    }
+
     void destroy() {
         if (!ready) {
             return;
@@ -1239,9 +1280,9 @@ final class VkRayTracing {
             destroyBlas(blas);
         }
         structures.clear();
-        // Not in that map — it is one structure rebuilt every frame rather than
-        // one per chunk slot — so it is freed by name or not at all.
-        destroyBlas(creatureBlas);
+        for (int i = 0; i < CREATURE_RING_SIZE; i++) {
+            destroyBlas(creatureRing[i]);
+        }
         // The device is idle here, so nothing can still be reading these.
         for (Retired entry : retired) {
             KHRAccelerationStructure.vkDestroyAccelerationStructureKHR(device(), entry.structure, null);

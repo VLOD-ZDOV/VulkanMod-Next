@@ -1,6 +1,11 @@
 package net.vulkanmodnext.client;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.ModelRenderer;
+import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.player.EntityPlayer;
 import net.vulkanmodnext.VulkanBridge;
 import org.lwjgl.BufferUtils;
 
@@ -62,6 +67,8 @@ public final class EntityGeometry {
         final int glTexture;
         /** Packed ARGB laid over the skin; 0 for the ordinary case. */
         final int overlay;
+        /** Shadow-only batch (first-person player shadow in ray-tracing TLAS). */
+        final boolean shadowOnly;
         ByteBuffer vertices;
         int count;
         /** Whether anything was written here during the pass just gone. */
@@ -76,9 +83,10 @@ public final class EntityGeometry {
          */
         boolean glint;
 
-        Batch(int glTexture, int overlay) {
+        Batch(int glTexture, int overlay, boolean shadowOnly) {
             this.glTexture = glTexture;
             this.overlay = overlay;
+            this.shadowOnly = shadowOnly;
             this.vertices = BufferUtils.createByteBuffer(64 * 1024).order(ByteOrder.nativeOrder());
         }
     }
@@ -106,6 +114,7 @@ public final class EntityGeometry {
     private static long deepParts;
     private static int lastQuads;
     private static int lastBatches;
+    private static boolean shadowOnlyCapture;
 
     private EntityGeometry() {
     }
@@ -369,19 +378,22 @@ public final class EntityGeometry {
         if (glTexture <= 0) {
             return null;
         }
-        if (current != null && current.glTexture == glTexture && current.overlay == tint) {
+        boolean wantShadow = shadowOnlyCapture;
+        if (current != null && current.glTexture == glTexture
+                && current.overlay == tint && current.shadowOnly == wantShadow) {
             current.used = true;
             return current;
         }
         for (int i = 0; i < BATCHES.size(); i++) {
             Batch batch = BATCHES.get(i);
-            if (batch.glTexture == glTexture && batch.overlay == tint) {
+            if (batch.glTexture == glTexture && batch.overlay == tint
+                    && batch.shadowOnly == wantShadow) {
                 batch.used = true;
                 current = batch;
                 return batch;
             }
         }
-        Batch batch = new Batch(glTexture, tint);
+        Batch batch = new Batch(glTexture, tint, wantShadow);
         batch.used = true;
         BATCHES.add(batch);
         current = batch;
@@ -414,6 +426,48 @@ public final class EntityGeometry {
      * set the slot count said sixteen skins in a session, so this is a bound
      * that should never be reached.
      */
+    /**
+     * Captures the first-person view entity's model into shadow-only geometry so
+     * it casts animated sun and traced-light shadows in ray tracing without
+     * rasterizing on top of the camera.
+     */
+    public static void captureFirstPersonShadow(Minecraft mc, Entity viewer, float partialTicks) {
+        if (!viewKnown || mc == null || viewer == null || mc.gameSettings == null) {
+            return;
+        }
+        if (mc.gameSettings.thirdPersonView != 0
+                || !VulkanConfig.isVulkanEntities()
+                || !VulkanConfig.isRayTracing()
+                || (VulkanConfig.getSunShadows() <= 0 && VulkanConfig.getTracedLights() <= 0)
+                || !GlMatrixMirror.isTracking()) {
+            return;
+        }
+        if ((viewer instanceof EntityPlayer && ((EntityPlayer) viewer).isSpectator())
+                || (viewer instanceof EntityLivingBase && ((EntityLivingBase) viewer).isPlayerSleeping())) {
+            return;
+        }
+        boolean wasShadows = mc.gameSettings.entityShadows;
+        shadowOnlyCapture = true;
+        current = null;
+        overlay = 0;
+        mc.gameSettings.entityShadows = false;
+        GlStateManager.colorMask(false, false, false, false);
+        GlStateManager.depthMask(false);
+        try {
+            mc.getRenderManager().renderEntityStatic(viewer, partialTicks, true);
+        } catch (Throwable ignored) {
+            // Best-effort self-shadow; never fail the entity pass.
+        } finally {
+            GlStateManager.colorMask(true, true, true, true);
+            GlStateManager.depthMask(true);
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            mc.gameSettings.entityShadows = wasShadows;
+            shadowOnlyCapture = false;
+            current = null;
+            overlay = 0;
+        }
+    }
+
     /** The bridge lives in this package; the mixin does not. */
     public static void flushToBridge() {
         flush(TerrainHooks.liveBridge());
@@ -494,7 +548,7 @@ public final class EntityGeometry {
             // opaque where it is drawn at all, and the edges of a cape or a
             // wing are a hard boundary, not a fade.
             bridge.submitSprites(batch.vertices, batch.count, slot, 0.1f, batch.overlay,
-                    batch.glint);
+                    batch.glint, batch.shadowOnly);
             batch.vertices.clear();
             batches++;
             quads += batch.count / 4;

@@ -78,6 +78,9 @@ final class VkRayTracing {
                 + "Vulkan 1.2 nor KHR_acceleration_structure\n");
     }
 
+    void clearWorld() {
+    }
+
     void destroy() {
     }
 }

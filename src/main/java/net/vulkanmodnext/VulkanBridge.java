@@ -16,6 +16,9 @@ public interface VulkanBridge {
     /** Releases all Vulkan resources. Safe to call more than once. */
     void destroy();
 
+    /** Flushes retired chunk geometry buffers when leaving a world. */
+    void onWorldUnload();
+
     boolean isInitialized();
 
     /** Human-readable summary of the selected GPU, for logs and the F3 screen. */
@@ -103,6 +106,9 @@ public interface VulkanBridge {
      * offset point.
      */
     void updateCameraOffset(float[] offset);
+
+    /** Hands over the frame's model-view and projection matrices to avoid GL queries. */
+    void updateViewMatrices(float[] modelView, float[] projection);
 
     /** Frees the Vulkan mirror of a deleted game VBO. */
     void releaseChunkBuffer(int slot);
@@ -443,5 +449,12 @@ public interface VulkanBridge {
      */
     boolean submitSprites(java.nio.ByteBuffer vertices, int vertexCount, int spriteSlot,
                           float alphaCutoff, int overlay, boolean glint);
+
+    /**
+     * Submits a sprite batch with optional shadow-only visibility: kept in the
+     * ray-tracing creature BLAS while skipped from screen rasterization.
+     */
+    boolean submitSprites(java.nio.ByteBuffer vertices, int vertexCount, int spriteSlot,
+                          float alphaCutoff, int overlay, boolean glint, boolean shadowOnly);
 
 }

@@ -5,6 +5,19 @@ layout(set = 0, binding = 3, std140) uniform Frame {
     mat4 mvp;
     vec4 fogColor;   // rgb = colour, a = mode: 0 off, 1 linear, 2 exp, 3 exp2
     vec4 fogParams;  // x = start, y = end, z = density
+    vec4 lightInfo;
+    vec4 lights[32];
+    vec4 frameInfo;
+    vec4 heightFog;
+    vec4 materialSprites[16];
+    vec4 water;
+    vec4 screenMirror;
+    vec4 sun;
+    vec4 sunParams;
+    vec4 lightShadow;
+    vec4 surface;
+    vec4 world;
+    vec4 eye;
 } frame;
 
 // The one texture this batch draws from, in a set of its own.
@@ -41,6 +54,9 @@ layout(location = 3) in float vDistance;
 layout(location = 4) in vec3 vRelative;
 
 layout(location = 0) out vec4 outColor;
+#ifdef CREATURE_PASS
+layout(location = 1) out vec4 outScene;
+#endif
 
 // The face this creature's own geometry is showing.
 //
@@ -53,11 +69,13 @@ layout(location = 0) out vec4 outColor;
 // begins, which halos around anything thin. Here there is nothing to guess,
 // because the surface is being drawn at the moment the question is asked.
 vec3 faceOf(vec3 rel) {
-    vec3 n = normalize(cross(dFdx(rel), dFdy(rel)));
+    vec3 cr = cross(dFdx(rel), dFdy(rel));
+    float len2 = dot(cr, cr);
+    vec3 n = len2 > 1.0e-12 ? cr * inversesqrt(len2) : vec3(0.0, 1.0, 0.0);
     // Turned to face the eye. Which way round a captured model part is wound
     // is whatever the game happened to build, and half of them come out
     // backwards — a creature lit from inside reads as a hole in it.
-    return dot(n, rel) > 0.0 ? -n : n;
+    return dot(n, rel - frame.eye.xyz) > 0.0 ? -n : n;
 }
 
 // How much of its sky light a face keeps, by which way it is turned.
@@ -82,7 +100,8 @@ float sunFacing(vec3 rel) {
 // reads as the particle glowing.
 float fogFactor(int mode) {
     if (mode == 1) {
-        return (frame.fogParams.y - vDistance) / (frame.fogParams.y - frame.fogParams.x);
+        float span = frame.fogParams.y - frame.fogParams.x;
+        return abs(span) > 1.0e-5 ? (frame.fogParams.y - vDistance) / span : 0.0;
     }
     if (mode == 2) {
         return exp(-frame.fogParams.z * vDistance);
@@ -113,6 +132,9 @@ void main() {
     // After the alpha test, so the silhouette shown is the real one.
     if (draw.params.z > 0.5 && draw.params.y > 0.5) {
         outColor = vec4(vec3(facing) * texel.a, texel.a);
+#ifdef CREATURE_PASS
+        outScene = vec4(vec3(facing) * texel.a, 0.24);
+#endif
         return;
     }
     // Only the sky half of the lightmap moves, and that is the whole reason a
@@ -157,4 +179,9 @@ void main() {
     // for the same reason: this target is blended over the game's frame a
     // second time, and only colour carrying its own coverage survives that.
     outColor = vec4(shaded * texel.a, texel.a);
+#ifdef CREATURE_PASS
+    // Mirror opaque creatures into colorImage so water refraction sees submerged
+    // entities and post-pass occlusion never reads background grass/leaves alpha.
+    outScene = glint ? vec4(shaded * texel.a, 0.0) : vec4(shaded, 0.24);
+#endif
 }
