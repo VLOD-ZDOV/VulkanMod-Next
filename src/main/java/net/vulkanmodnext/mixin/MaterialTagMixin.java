@@ -10,6 +10,7 @@ import net.minecraft.world.IBlockAccess;
 import net.vulkanmodnext.client.AnimatedSprites;
 import net.vulkanmodnext.client.ChunkBuildStats;
 import net.vulkanmodnext.client.MaterialRuns;
+import net.vulkanmodnext.client.TerrainHooks;
 import net.vulkanmodnext.client.VulkanConfig;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -62,7 +63,7 @@ public abstract class MaterialTagMixin implements AnimatedSprites.SpriteMarked {
     private boolean vulkanmodnext$tagBlock(BlockRendererDispatcher dispatcher, IBlockState state,
                                           BlockPos pos, IBlockAccess world, BufferBuilder builder) {
         boolean drew = dispatcher.renderBlock(state, pos, world, builder);
-        if (VulkanConfig.isMaterialTags()) {
+        if (VulkanConfig.isMaterialTags() && TerrainHooks.isVulkanReady()) {
             // Read after the call, and for every block rather than only the
             // ones that drew: a block that added nothing still ends where the
             // one before it ended, and asking the buffer is what keeps this
@@ -81,7 +82,7 @@ public abstract class MaterialTagMixin implements AnimatedSprites.SpriteMarked {
 
     @Inject(method = "preRenderBlocks", at = @At("HEAD"))
     private void vulkanmodnext$beginLayer(BufferBuilder builder, BlockPos pos, CallbackInfo ci) {
-        if (VulkanConfig.isMaterialTags()) {
+        if (VulkanConfig.isMaterialTags() && TerrainHooks.isVulkanReady()) {
             MaterialRuns.begin(builder);
         }
     }

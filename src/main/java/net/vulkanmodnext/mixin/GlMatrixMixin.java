@@ -34,72 +34,114 @@ public abstract class GlMatrixMixin {
      */
     @Inject(method = "setActiveTexture", at = @At("HEAD"))
     private static void vulkanmodnext$activeTexture(int texture, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlTextureMirror.setActiveTexture(texture);
     }
 
     @Inject(method = "bindTexture", at = @At("HEAD"))
     private static void vulkanmodnext$bindTexture(int texture, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlTextureMirror.bindTexture(texture);
     }
 
     @Inject(method = "color(FFFF)V", at = @At("HEAD"))
     private static void vulkanmodnext$color4(float r, float g, float b, float a, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlTextureMirror.color(r, g, b, a);
     }
 
     @Inject(method = "color(FFF)V", at = @At("HEAD"))
     private static void vulkanmodnext$color3(float r, float g, float b, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlTextureMirror.color(r, g, b, 1.0f);
     }
 
     @Inject(method = "matrixMode", at = @At("HEAD"))
     private static void vulkanmodnext$matrixMode(int mode, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.setMode(mode);
     }
 
     @Inject(method = "pushMatrix", at = @At("HEAD"))
     private static void vulkanmodnext$push(CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.push();
     }
 
     @Inject(method = "popMatrix", at = @At("HEAD"))
     private static void vulkanmodnext$pop(CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.pop();
     }
 
     @Inject(method = "loadIdentity", at = @At("HEAD"))
     private static void vulkanmodnext$identity(CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.loadIdentity();
     }
 
     @Inject(method = "translate(FFF)V", at = @At("HEAD"))
     private static void vulkanmodnext$translateF(float x, float y, float z, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.translate(x, y, z);
     }
 
     @Inject(method = "translate(DDD)V", at = @At("HEAD"))
     private static void vulkanmodnext$translateD(double x, double y, double z, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.translate(x, y, z);
     }
 
     @Inject(method = "scale(FFF)V", at = @At("HEAD"))
     private static void vulkanmodnext$scaleF(float x, float y, float z, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.scale(x, y, z);
     }
 
     @Inject(method = "scale(DDD)V", at = @At("HEAD"))
     private static void vulkanmodnext$scaleD(double x, double y, double z, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.scale(x, y, z);
     }
 
     @Inject(method = "rotate(FFFF)V", at = @At("HEAD"))
     private static void vulkanmodnext$rotate(float angle, float x, float y, float z,
                                             CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.rotate(angle, x, y, z);
     }
 
     @Inject(method = "multMatrix", at = @At("HEAD"))
     private static void vulkanmodnext$multiply(FloatBuffer matrix, CallbackInfo ci) {
+        if (!GlMatrixMirror.isTracking()) {
+            return;
+        }
         GlMatrixMirror.multiply(matrix);
     }
 }

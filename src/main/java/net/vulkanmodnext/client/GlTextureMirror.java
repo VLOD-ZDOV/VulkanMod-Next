@@ -39,6 +39,17 @@ public final class GlTextureMirror {
     private GlTextureMirror() {
     }
 
+    static void reset() {
+        activeUnit = 0;
+        java.util.Arrays.fill(BOUND, 0);
+        red = 1.0f;
+        green = 1.0f;
+        blue = 1.0f;
+        alpha = 1.0f;
+        lightU = 0.0f;
+        lightV = 0.0f;
+    }
+
     /**
      * The game hands this the raw enum, the same as OpenGL takes, and turns it
      * into an index the same way — subtracting the enum of the first unit.

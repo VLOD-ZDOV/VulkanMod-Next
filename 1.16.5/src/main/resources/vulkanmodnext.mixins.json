@@ -53,7 +53,12 @@
     "RenderTypeAccess",
     "RenderTypeStateAccess",
     "TextureStateAccess",
-    "RenderStateAccess"
+    "RenderStateAccess",
+    "MinecraftAccess",
+    "MainWindowAccess",
+    "RenderScaleMixin",
+    "SignTextDistanceMixin",
+    "SmartLeavesMixin"
   ],
   "injectors": {
     "defaultRequire": 0

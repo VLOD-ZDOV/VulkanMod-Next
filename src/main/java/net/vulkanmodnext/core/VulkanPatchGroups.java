@@ -83,7 +83,7 @@ public final class VulkanPatchGroups {
         group(CORE, "Vulkan Terrain",
                 "Everything else. Turning this off is turning the renderer off, which the "
                         + "Vulkan Terrain setting already does without restarting the game.",
-                "ChunkRenderContainerMixin", "ChunkUploadMixin", "GameShutdownMixin",
+                "ChunkRenderContainerAccessor", "ChunkRenderContainerMixin", "ChunkUploadMixin", "GameShutdownMixin",
                 "GlMatrixMixin", "GuiVideoSettingsMixin", "LightmapCoordMixin",
                 "MaterialTagMixin", "RenderChunkAccessor", "RenderChunkDirtyMixin",
                 "RenderGlobalAccessor", "VboRenderListMixin", "VertexBufferMixin",
@@ -108,7 +108,7 @@ public final class VulkanPatchGroups {
         group(PARTICLES, "Particles",
                 "Particles are drawn by the game in OpenGL, one draw call each, as they "
                         + "always were.",
-                "ExplosionParticleMixin", "ParticleRenderMixin", "TntRenderMixin");
+                "ExplosionParticleMixin", "ParticleCullMixin", "ParticleRenderMixin", "TntRenderMixin");
         group(SKY, "Sky and Weather",
                 "Sky, clouds, rain and the effects drawn over the finished frame — bloom, "
                         + "tone mapping and the fog distance slider — all stop.",
@@ -123,9 +123,10 @@ public final class VulkanPatchGroups {
                         + "thread count, the near plane, the entity distance caps and the "
                         + "diagnostics timers. Everything still draws.",
                 "ChunkBuildThreadsMixin", "ChunkPreloadMixin", "EntityRenderDistanceMixin",
-                "FramePhaseMixin", "LoopPhaseMixin",
-                "NearPlaneMixin", "RebuildNearMixin", "ResourcePackIconMixin",
-                "TileEntityRenderDistanceMixin", "VanillaFrameMixin", "WorldDisplayMixin");
+                "FramePhaseMixin", "LoopPhaseMixin", "MinecraftAccessor",
+                "NearPlaneMixin", "RebuildNearMixin", "RenderScaleMixin", "ResourcePackIconMixin",
+                "SignTextDistanceMixin", "SmartLeavesMixin", "TileEntityRenderDistanceMixin",
+                "VanillaFrameMixin", "WorldDisplayMixin");
     }
 
     private VulkanPatchGroups() {

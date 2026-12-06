@@ -9,6 +9,7 @@ import net.minecraft.client.renderer.vertex.VertexBuffer;
 import net.minecraft.util.BlockRenderLayer;
 import net.vulkanmodnext.client.ChunkMirror;
 import net.vulkanmodnext.client.MaterialRuns;
+import net.vulkanmodnext.client.TerrainHooks;
 import net.vulkanmodnext.client.VertexBufferSlot;
 import net.vulkanmodnext.client.VulkanConfig;
 import org.spongepowered.asm.mixin.Mixin;
@@ -56,11 +57,16 @@ public abstract class ChunkUploadMixin {
         if (vertexBuffer == null) {
             return;
         }
-        int slot = ((VertexBufferSlot) (Object) vertexBuffer).vulkanmodnext$slotOrAssign();
+        boolean translucent = layer == BlockRenderLayer.TRANSLUCENT;
+        VertexBufferSlot slotTarget = (VertexBufferSlot) (Object) vertexBuffer;
+        slotTarget.vulkanmodnext$setGlTranslucent(translucent);
+        if (!TerrainHooks.isVulkanReady()) {
+            return;
+        }
+        int slot = slotTarget.vulkanmodnext$slotOrAssign();
         // On both threads, and before the geometry either way: this is the last
         // place that still knows which BufferBuilder holds the chunk, and the
         // runs recorded against it are keyed by nothing else.
-        boolean translucent = layer == BlockRenderLayer.TRANSLUCENT;
         // Before the geometry on both threads, for the same reason the runs are:
         // this is the last place that knows which layer the slot is for, and the
         // copy needs to know before it decides whether it may sort the quads.

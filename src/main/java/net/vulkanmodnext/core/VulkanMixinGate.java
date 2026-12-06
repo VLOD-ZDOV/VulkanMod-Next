@@ -98,5 +98,90 @@ public class VulkanMixinGate implements IMixinConfigPlugin {
     @Override
     public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName,
                           IMixinInfo mixinInfo) {
+        checkApplied(targetClassName, targetClass, mixinClassName, mixinInfo);
+    }
+
+    private static final String[] INJECTORS = {
+            "Lorg/spongepowered/asm/mixin/injection/Inject;",
+            "Lorg/spongepowered/asm/mixin/injection/Redirect;",
+            "Lorg/spongepowered/asm/mixin/injection/ModifyVariable;",
+            "Lorg/spongepowered/asm/mixin/injection/ModifyConstant;",
+            "Lorg/spongepowered/asm/mixin/injection/ModifyArg;",
+    };
+
+    private static void checkApplied(String targetClassName, ClassNode targetClass,
+                                     String mixinClassName, IMixinInfo mixinInfo) {
+        try {
+            String group = VulkanPatchGroups.of(mixinClassName);
+            if (VulkanPatchGroups.isEssential(group)) {
+                return;
+            }
+            ClassNode mixinNode = mixinInfo.getClassNode(0);
+            java.util.Set<String> called = new java.util.HashSet<String>();
+            for (org.objectweb.asm.tree.MethodNode method : targetClass.methods) {
+                for (org.objectweb.asm.tree.AbstractInsnNode insn = method.instructions.getFirst();
+                        insn != null; insn = insn.getNext()) {
+                    if (insn instanceof org.objectweb.asm.tree.MethodInsnNode
+                            && ((org.objectweb.asm.tree.MethodInsnNode) insn).owner
+                                    .equals(targetClass.name)) {
+                        called.add(((org.objectweb.asm.tree.MethodInsnNode) insn).name);
+                    }
+                }
+            }
+            for (org.objectweb.asm.tree.MethodNode handler : mixinNode.methods) {
+                if (!isRequiredInjector(handler)) {
+                    continue;
+                }
+                boolean landed = false;
+                for (String name : called) {
+                    if (name.equals(handler.name) || name.endsWith("$" + handler.name)) {
+                        landed = true;
+                        break;
+                    }
+                }
+                if (!landed) {
+                    String simple = mixinClassName.substring(mixinClassName.lastIndexOf('.') + 1);
+                    String reason = simple + "." + handler.name + " missed in " + targetClassName;
+                    VulkanPatchState.quarantine(group, reason);
+                    System.out.println("[VulkanModNext] Quarantined " + VulkanPatchGroups.title(group)
+                            + ": " + reason);
+                    return;
+                }
+            }
+        } catch (Throwable failure) {
+            System.out.println("[VulkanModNext] Post-apply check failed for " + mixinClassName
+                    + ". " + failure);
+        }
+    }
+
+    private static boolean isRequiredInjector(org.objectweb.asm.tree.MethodNode method) {
+        for (List<org.objectweb.asm.tree.AnnotationNode> list : java.util.Arrays.asList(
+                method.visibleAnnotations, method.invisibleAnnotations)) {
+            if (list == null) {
+                continue;
+            }
+            for (org.objectweb.asm.tree.AnnotationNode annotation : list) {
+                boolean injector = false;
+                for (String desc : INJECTORS) {
+                    if (desc.equals(annotation.desc)) {
+                        injector = true;
+                        break;
+                    }
+                }
+                if (!injector) {
+                    continue;
+                }
+                if (annotation.values != null) {
+                    for (int i = 0; i + 1 < annotation.values.size(); i += 2) {
+                        if ("require".equals(annotation.values.get(i))
+                                && Integer.valueOf(0).equals(annotation.values.get(i + 1))) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
     }
 }

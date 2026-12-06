@@ -222,7 +222,12 @@ public final class VulkanConfig {
      * silent before anything depends on it.
      */
     static final boolean DEF_MATERIAL_TAGS = false;
-    static final boolean DEF_SMART_ANIMATIONS = false;
+    static final boolean DEF_SMART_ANIMATIONS = true;
+    static final int DEF_RENDER_SCALE = 100;
+    static final boolean DEF_SMART_LEAVES = false;
+    static final boolean DEF_PARTICLE_FRUSTUM_CULL = true;
+    static final int DEF_MAX_PARTICLES = 0;
+    static final int DEF_SIGN_TEXT_DISTANCE = 32;
     /**
      * Paint the terrain by what it is made of instead of by its texture.
      *
@@ -704,6 +709,16 @@ public final class VulkanConfig {
     private static volatile boolean fastRebuildNear = DEF_FAST_REBUILD_NEAR;
     private static volatile boolean materialTags = DEF_MATERIAL_TAGS;
     private static volatile boolean smartAnimations = DEF_SMART_ANIMATIONS;
+    private static int renderScale = DEF_RENDER_SCALE;
+    private static volatile boolean smartLeaves = DEF_SMART_LEAVES;
+    private static volatile boolean particleFrustumCull = DEF_PARTICLE_FRUSTUM_CULL;
+    private static int maxParticles = DEF_MAX_PARTICLES;
+    private static int signTextDistance = DEF_SIGN_TEXT_DISTANCE;
+    private static Integer forcedRenderScale;
+    private static Boolean forcedSmartLeaves;
+    private static Boolean forcedParticleFrustumCull;
+    private static Integer forcedMaxParticles;
+    private static Integer forcedSignTextDistance;
     private static boolean showMaterials = DEF_SHOW_MATERIALS;
     private static boolean showOcclusion = DEF_SHOW_OCCLUSION;
     private static boolean showMotion = DEF_SHOW_MOTION;
@@ -1376,6 +1391,61 @@ public final class VulkanConfig {
                         + "The client is sent the list of blocks an explosion destroyed and asks "
                         + "for two particles at each one, so a large charge of TNT is tens of "
                         + "thousands of them born in a single tick. 0 leaves it to the game.");
+        renderScale = config.getInt("renderScale", CATEGORY_OPTIMIZATION,
+                DEF_RENDER_SCALE, 50, 100,
+                "Internal world render resolution in percent. HUD, chat and menus stay sharp "
+                        + "at native resolution while lowering this cuts GPU fill-rate load.");
+        String renderScalePin = System.getProperty("vulkanmodnext.renderScale");
+        if (renderScalePin != null) {
+            try {
+                int v = Math.max(50, Math.min(100, Integer.parseInt(renderScalePin.trim())));
+                renderScale = v;
+                forcedRenderScale = v;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        smartLeaves = config.getBoolean("smartLeaves", CATEGORY_OPTIMIZATION,
+                DEF_SMART_LEAVES,
+                "Skip interior faces between adjacent leaf blocks even on Fancy graphics.");
+        String smartLeavesPin = System.getProperty("vulkanmodnext.smartLeaves");
+        if (smartLeavesPin != null) {
+            boolean v = Boolean.parseBoolean(smartLeavesPin);
+            smartLeaves = v;
+            forcedSmartLeaves = v;
+        }
+        particleFrustumCull = config.getBoolean("particleFrustumCull", CATEGORY_OPTIMIZATION,
+                DEF_PARTICLE_FRUSTUM_CULL,
+                "Skip rendering particles outside the camera view frustum.");
+        String particleCullPin = System.getProperty("vulkanmodnext.particleFrustumCull");
+        if (particleCullPin != null) {
+            boolean v = Boolean.parseBoolean(particleCullPin);
+            particleFrustumCull = v;
+            forcedParticleFrustumCull = v;
+        }
+        maxParticles = config.getInt("maxParticles", CATEGORY_OPTIMIZATION,
+                DEF_MAX_PARTICLES, 0, 4000,
+                "Maximum number of active world particles kept at once. 0 leaves vanilla's limit.");
+        String maxParticlesPin = System.getProperty("vulkanmodnext.maxParticles");
+        if (maxParticlesPin != null) {
+            try {
+                int v = Math.max(0, Math.min(4000, Integer.parseInt(maxParticlesPin.trim())));
+                maxParticles = v;
+                forcedMaxParticles = v;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        signTextDistance = config.getInt("signTextDistance", CATEGORY_OPTIMIZATION,
+                DEF_SIGN_TEXT_DISTANCE, 0, 128,
+                "Stop formatting and drawing text on signs beyond this distance in blocks. 0 draws all signs.");
+        String signTextPin = System.getProperty("vulkanmodnext.signTextDistance");
+        if (signTextPin != null) {
+            try {
+                int v = Math.max(0, Math.min(128, Integer.parseInt(signTextPin.trim())));
+                signTextDistance = v;
+                forcedSignTextDistance = v;
+            } catch (NumberFormatException ignored) {
+            }
+        }
         timeControl = config.getInt("timeControl", CATEGORY_GENERAL, DEF_TIME_CONTROL, 0, 2,
                 "Whether the time of day you see is the world's own, held where it was, or set "
                         + "by the slider below. Nothing is sent to the server and nothing is "
@@ -1764,6 +1834,11 @@ public final class VulkanConfig {
         setFogEnabled(DEF_FOG);
         setZoomEnabled(DEF_ZOOM);
         setZoomFactor(DEF_ZOOM_FACTOR);
+        setRenderScale(DEF_RENDER_SCALE);
+        setSmartLeaves(DEF_SMART_LEAVES);
+        setParticleFrustumCull(DEF_PARTICLE_FRUSTUM_CULL);
+        setMaxParticles(DEF_MAX_PARTICLES);
+        setSignTextDistance(DEF_SIGN_TEXT_DISTANCE);
     }
 
     public static boolean isChunkPreloadEnabled() {
@@ -1868,6 +1943,59 @@ public final class VulkanConfig {
         }
         smartAnimations = value;
         store(CATEGORY_OPTIMIZATION, "smartAnimations", value);
+    }
+
+    public static int getRenderScale() {
+        return forcedRenderScale != null ? forcedRenderScale : renderScale;
+    }
+
+    public static void setRenderScale(int value) {
+        int clamped = Math.max(50, Math.min(100, value));
+        renderScale = clamped;
+        store(CATEGORY_OPTIMIZATION, "renderScale", clamped);
+        applySystemProperties();
+    }
+
+    public static boolean isSmartLeaves() {
+        return forcedSmartLeaves != null ? forcedSmartLeaves : smartLeaves;
+    }
+
+    public static void setSmartLeaves(boolean value) {
+        smartLeaves = value;
+        store(CATEGORY_OPTIMIZATION, "smartLeaves", value);
+        applySystemProperties();
+    }
+
+    public static boolean isParticleFrustumCull() {
+        return forcedParticleFrustumCull != null ? forcedParticleFrustumCull : particleFrustumCull;
+    }
+
+    public static void setParticleFrustumCull(boolean value) {
+        particleFrustumCull = value;
+        store(CATEGORY_OPTIMIZATION, "particleFrustumCull", value);
+        applySystemProperties();
+    }
+
+    public static int getMaxParticles() {
+        return forcedMaxParticles != null ? forcedMaxParticles : maxParticles;
+    }
+
+    public static void setMaxParticles(int value) {
+        int clamped = Math.max(0, Math.min(4000, value));
+        maxParticles = clamped;
+        store(CATEGORY_OPTIMIZATION, "maxParticles", clamped);
+        applySystemProperties();
+    }
+
+    public static int getSignTextDistance() {
+        return forcedSignTextDistance != null ? forcedSignTextDistance : signTextDistance;
+    }
+
+    public static void setSignTextDistance(int value) {
+        int clamped = Math.max(0, Math.min(128, value));
+        signTextDistance = clamped;
+        store(CATEGORY_OPTIMIZATION, "signTextDistance", clamped);
+        applySystemProperties();
     }
 
     /**
@@ -2959,6 +3087,11 @@ public final class VulkanConfig {
         publish("vulkanmodnext.preloadScan", Integer.toString(preloadScan));
         publish("vulkanmodnext.aoRadius", Integer.toString(aoRadius));
         publish("vulkanmodnext.smartAnimations", Boolean.toString(smartAnimations));
+        publish("vulkanmodnext.renderScale", Integer.toString(renderScale));
+        publish("vulkanmodnext.smartLeaves", Boolean.toString(smartLeaves));
+        publish("vulkanmodnext.particleFrustumCull", Boolean.toString(particleFrustumCull));
+        publish("vulkanmodnext.maxParticles", Integer.toString(maxParticles));
+        publish("vulkanmodnext.signTextDistance", Integer.toString(signTextDistance));
         publish("vulkanmodnext.showMaterials", Boolean.toString(showMaterials));
         publish("vulkanmodnext.showOcclusion", Boolean.toString(showOcclusion));
         publish("vulkanmodnext.showMotion", Boolean.toString(showMotion));

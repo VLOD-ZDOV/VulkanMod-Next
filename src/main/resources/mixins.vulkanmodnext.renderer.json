@@ -6,10 +6,11 @@
   "target": "@env(DEFAULT)",
   "minVersion": "0.8.5",
   "compatibilityLevel": "JAVA_8",
-  "injectors": { "defaultRequire": 1 },
+  "injectors": { "defaultRequire": 0 },
   "mixins": [],
   "server": [],
   "client": [
+    "ChunkRenderContainerAccessor",
     "ViewFrustumAccessor",
     "VertexBufferMixin",
     "ChunkRenderContainerMixin",
@@ -54,6 +55,8 @@
     "TntRenderMixin",
     "HeldItemLightMixin",
     "MaterialTagMixin",
+    "MinecraftAccessor",
+    "RenderScaleMixin",
     "SceneBloomMixin"
   ]
 }

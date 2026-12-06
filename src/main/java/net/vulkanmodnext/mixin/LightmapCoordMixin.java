@@ -1,6 +1,7 @@
 package net.vulkanmodnext.mixin;
 
 import net.minecraft.client.renderer.OpenGlHelper;
+import net.vulkanmodnext.client.GlMatrixMirror;
 import net.vulkanmodnext.client.GlTextureMirror;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -23,7 +24,7 @@ public abstract class LightmapCoordMixin {
 
     @Inject(method = "setLightmapTextureCoords", at = @At("HEAD"))
     private static void vulkanmodnext$lightmap(int target, float x, float y, CallbackInfo ci) {
-        if (target == OpenGlHelper.lightmapTexUnit) {
+        if (GlMatrixMirror.isTracking() && target == OpenGlHelper.lightmapTexUnit) {
             GlTextureMirror.lightmap(x, y);
         }
     }

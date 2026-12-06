@@ -15,6 +15,7 @@ import net.minecraft.tileentity.TileEntity;
 import net.vulkanmodnext.client.AnimatedSprites;
 import net.vulkanmodnext.client.MaterialRuns;
 import net.vulkanmodnext.client.VulkanConfig;
+import net.vulkanmodnext.client.VulkanStartup;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -58,7 +59,8 @@ public abstract class MaterialTagMixin {
         // Smart animations share this call rather than wrapping it a second
         // time: two redirects on one call site cannot both apply.
         AnimatedSprites.recordBlock(state);
-        if (VulkanConfig.on("materialTags") && builder instanceof BufferBuilder) {
+        if (VulkanConfig.on("materialTags") && VulkanStartup.context() != null
+                && builder instanceof BufferBuilder) {
             // Read after the call, and for every block rather than only the
             // ones that drew: a block that added nothing still ends where the
             // one before it ended, and the buffer is what knows where that is.
@@ -80,7 +82,8 @@ public abstract class MaterialTagMixin {
                                           FluidState fluid) {
         boolean drew = dispatcher.renderLiquid(pos, world, builder, fluid);
         AnimatedSprites.recordFluid(fluid, world, pos);
-        if (VulkanConfig.on("materialTags") && builder instanceof BufferBuilder) {
+        if (VulkanConfig.on("materialTags") && VulkanStartup.context() != null
+                && builder instanceof BufferBuilder) {
             BufferBuilder buffer = (BufferBuilder) builder;
             MaterialRuns.recordFluid(fluid, buffer,
                     ((BufferBuilderAccess) buffer).vulkanmodnext$vertices());

@@ -1,10 +1,15 @@
 package net.vulkanmodnext.mixin;
 
+import net.minecraft.client.renderer.OpenGlHelper;
+import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.renderer.vertex.VertexBuffer;
+import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.vulkanmodnext.client.ChunkMirror;
 import net.vulkanmodnext.client.ChunkSlots;
+import net.vulkanmodnext.client.GlFacingGroups;
 import net.vulkanmodnext.client.TerrainHooks;
 import net.vulkanmodnext.client.VertexBufferSlot;
+import net.vulkanmodnext.client.VulkanConfig;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -36,6 +41,12 @@ public abstract class VertexBufferMixin implements VertexBufferSlot {
     @Unique
     private volatile int vulkanmodnext$slot = ChunkSlots.UNASSIGNED;
 
+    @Unique
+    private volatile boolean vulkanmodnext$glTranslucent;
+
+    @Unique
+    private GlFacingGroups.ChunkGroups vulkanmodnext$glGroups;
+
     @Override
     public int vulkanmodnext$slot() {
         return vulkanmodnext$slot;
@@ -54,30 +65,72 @@ public abstract class VertexBufferMixin implements VertexBufferSlot {
         return vulkanmodnext$slot;
     }
 
+    @Override
+    public void vulkanmodnext$setGlTranslucent(boolean translucent) {
+        this.vulkanmodnext$glTranslucent = translucent;
+    }
+
+    @Override
+    public GlFacingGroups.ChunkGroups vulkanmodnext$glGroups() {
+        return this.vulkanmodnext$glGroups;
+    }
+
+    @Shadow
+    private VertexFormat vertexFormat;
+
     /** Vanilla's vertex count, and the reason the whole method is cancelled. */
     @Shadow
     private int count;
 
+    @Shadow
+    public abstract void bindBuffer();
+
+    @Shadow
+    public abstract void unbindBuffer();
+
     @Inject(method = "bufferData", at = @At("HEAD"), cancellable = true)
     private void vulkanmodnext$mirrorUpload(ByteBuffer data, CallbackInfo ci) {
-        // The mirror takes its copy first, whatever happens next.
-        ChunkMirror.onBufferData(vulkanmodnext$slotOrAssign(), data);
-        if (!TerrainHooks.dropVanillaBuffers()) {
+        if (TerrainHooks.isVulkanReady()) {
+            // The mirror takes its copy first, whatever happens next.
+            ChunkMirror.onBufferData(vulkanmodnext$slotOrAssign(), data);
+            if (!TerrainHooks.dropVanillaBuffers()) {
+                this.vulkanmodnext$glGroups = null;
+                return;
+            }
+            // Skipping only the glBufferData call would leave the count set for a
+            // buffer with nothing in it, and any vanilla draw that slipped through
+            // would read past the end of an empty buffer. Zeroing it first means
+            // the worst case is a chunk that draws nothing.
+            //
+            // Vanilla's whole method is these four lines: bind, upload, unbind, set
+            // the count. With the upload gone the binds have nothing to do either.
+            this.vulkanmodnext$glGroups = null;
+            this.count = 0;
+            ci.cancel();
             return;
         }
-        // Skipping only the glBufferData call would leave the count set for a
-        // buffer with nothing in it, and any vanilla draw that slipped through
-        // would read past the end of an empty buffer. Zeroing it first means
-        // the worst case is a chunk that draws nothing.
-        //
-        // Vanilla's whole method is these four lines: bind, upload, unbind, set
-        // the count. With the upload gone the binds have nothing to do either.
-        this.count = 0;
+        this.vulkanmodnext$glGroups = null;
+        if (!VulkanConfig.isGroupFacings()
+                || this.vulkanmodnext$glTranslucent
+                || this.vertexFormat != DefaultVertexFormats.BLOCK
+                || data == null) {
+            return;
+        }
+        GlFacingGroups.SortedResult sorted = GlFacingGroups.sortQuads(data);
+        if (sorted == null) {
+            return;
+        }
+        this.bindBuffer();
+        OpenGlHelper.glBufferData(OpenGlHelper.GL_ARRAY_BUFFER, sorted.buffer, 35044);
+        this.unbindBuffer();
+        this.count = sorted.groups.totalVertices();
+        this.vulkanmodnext$glGroups = sorted.groups;
         ci.cancel();
     }
 
     @Inject(method = "deleteGlBuffers", at = @At("HEAD"))
     private void vulkanmodnext$mirrorDelete(CallbackInfo ci) {
+        this.vulkanmodnext$glGroups = null;
         int slot;
         synchronized (this) {
             slot = vulkanmodnext$slot;

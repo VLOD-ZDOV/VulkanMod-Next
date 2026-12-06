@@ -119,6 +119,7 @@ public final class ParticleHooks {
             builder = new BufferBuilder(256);
         }
         int parked = 0;
+        boolean cull = VulkanConfig.on("particleFrustumCull");
         for (int i = 0; i < TYPES.length; i++) {
             Queue<Particle> queue = particles.get(TYPES[i]);
             if (queue == null || queue.isEmpty()) {
@@ -127,7 +128,7 @@ public final class ParticleHooks {
             builder.begin(7, DefaultVertexFormats.PARTICLE);
             try {
                 for (Particle particle : queue) {
-                    if (!particle.shouldCull() || frustum.isVisible(particle.getBoundingBox())) {
+                    if (!cull || !particle.shouldCull() || frustum.isVisible(particle.getBoundingBox())) {
                         particle.render(builder, camera, partialTicks);
                     }
                 }

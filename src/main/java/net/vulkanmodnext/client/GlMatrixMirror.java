@@ -89,6 +89,29 @@ public final class GlMatrixMirror {
     private static int mode = MODELVIEW;
     private static final float[] SCRATCH = new float[16];
     private static final float[] PRODUCT = new float[16];
+    private static volatile boolean tracking;
+
+    public static boolean isTracking() {
+        return tracking;
+    }
+
+    /** Enables or disables GlStateManager mirroring; resets stacks on re-enable. */
+    public static void setTracking(boolean enable) {
+        if (enable && !tracking) {
+            top = 0;
+            textureTop = 0;
+            textureOverflow = 0;
+            overflowed = false;
+            mode = MODELVIEW;
+            identity(STACK[0]);
+            for (int i = 0; i < TEXTURE_DEPTH; i++) {
+                identity(TEXTURE_STACK[i]);
+                TEXTURE_MOVED[i] = false;
+            }
+            GlTextureMirror.reset();
+        }
+        tracking = enable;
+    }
 
     static {
         identity(STACK[0]);

@@ -8,6 +8,7 @@ import net.vulkanmodnext.client.ChunkLayers;
 import net.vulkanmodnext.client.ChunkMirror;
 import net.vulkanmodnext.client.MaterialRuns;
 import net.vulkanmodnext.client.VulkanConfig;
+import net.vulkanmodnext.client.VulkanStartup;
 import net.vulkanmodnext.client.VertexBufferSlot;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -46,7 +47,7 @@ public abstract class ChunkUploadMixin {
         // it decides whether it may sort the quads.
         boolean translucent = ChunkLayers.isTranslucent(target);
         ChunkMirror.onLayer(slot, translucent);
-        if (VulkanConfig.on("materialTags")) {
+        if (VulkanConfig.on("materialTags") && VulkanStartup.context() != null) {
             // Also before the geometry: this is the last place that still knows
             // which builder held the chunk, and the runs are keyed by nothing
             // else.

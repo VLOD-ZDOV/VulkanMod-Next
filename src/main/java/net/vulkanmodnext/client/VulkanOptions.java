@@ -272,6 +272,23 @@ final class VulkanOptions {
                                         mc.gameSettings.saveOptions();
                                     }
                                 }),
+                        new VRangeOption("Render Scale",
+                                "Internal resolution used for drawing the world, in percent. "
+                                        + "HUD, chat and menus stay sharp at native resolution while "
+                                        + "lowering this cuts GPU pixel work on weak integrated graphics.",
+                                Cost.of(Level.NONE, Level.SAVES_HIGH, Level.SAVES_LOW), null,
+                                50, 100, 5, "%", "Native (100%)",
+                                new VRangeOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getRenderScale();
+                                    }
+
+                                    @Override
+                                    public void set(int value) {
+                                        VulkanConfig.setRenderScale(value);
+                                    }
+                                }),
                         new VRangeOption("Max Framerate",
                                 "Frame cap. 260 means unlimited. A cap below your display's refresh "
                                         + "rate lowers load, heat and fan noise without costing you "
@@ -464,6 +481,23 @@ final class VulkanOptions {
                                     @Override
                                     public void set(int value) {
                                         VulkanConfig.setTileEntityDistance(value);
+                                    }
+                                }),
+                        new VRangeOption("Sign Text Distance",
+                                "Stop formatting and drawing text on signs beyond this distance. "
+                                        + "Signs far away still keep their wooden board while "
+                                        + "saving CPU layout and font quads.",
+                                Cost.of(Level.LOW, Level.LOW, Level.NONE), null,
+                                0, 128, 8, " blocks", "Unlimited",
+                                new VRangeOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getSignTextDistance();
+                                    }
+
+                                    @Override
+                                    public void set(int value) {
+                                        VulkanConfig.setSignTextDistance(value);
                                     }
                                 }),
                         new VSwitchOption("Entity Shadows",
@@ -1081,6 +1115,38 @@ final class VulkanOptions {
                                         VulkanConfig.setExplosionParticles(value);
                                     }
                                 }),
+                        new VSwitchOption("Particle Frustum Culling",
+                                "Skip rendering particles outside the camera view frustum. "
+                                        + "Avoids transforming and drawing smoke, flame and splash "
+                                        + "quads behind the camera.",
+                                Cost.of(Level.SAVES_LOW, Level.SAVES_LOW, Level.NONE), null,
+                                new VSwitchOption.Access() {
+                                    @Override
+                                    public boolean get() {
+                                        return VulkanConfig.isParticleFrustumCull();
+                                    }
+
+                                    @Override
+                                    public void set(boolean value) {
+                                        VulkanConfig.setParticleFrustumCull(value);
+                                    }
+                                }),
+                        new VRangeOption("Max Particles",
+                                "Cap total active world particles. Useful near farms, portals "
+                                        + "and heavy rain on weak hardware.",
+                                Cost.of(Level.SAVES_MEDIUM, Level.SAVES_LOW, Level.NONE), null,
+                                0, 4000, 200, "", "Unlimited",
+                                new VRangeOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getMaxParticles();
+                                    }
+
+                                    @Override
+                                    public void set(int value) {
+                                        VulkanConfig.setMaxParticles(value);
+                                    }
+                                }),
                         new VCyclingOption("Particles",
                                 "How many particles the game spawns. Minimal is a large win near "
                                         + "fire, potions and redstone.",
@@ -1120,6 +1186,25 @@ final class VulkanOptions {
                                         mc.gameSettings.fancyGraphics = index == 1;
                                         mc.gameSettings.saveOptions();
                                         mc.renderGlobal.loadRenderers();
+                                    }
+                                }),
+                        new VSwitchOption("Smart Leaves",
+                                "Cull interior faces between adjacent leaf blocks even on Fancy "
+                                        + "graphics. Cuts leaf vertex count and overdraw in forests "
+                                        + "while keeping tree silhouettes detailed.",
+                                Cost.of(Level.SAVES_LOW, Level.SAVES_MEDIUM, Level.SAVES_LOW), null,
+                                new VSwitchOption.Access() {
+                                    @Override
+                                    public boolean get() {
+                                        return VulkanConfig.isSmartLeaves();
+                                    }
+
+                                    @Override
+                                    public void set(boolean value) {
+                                        VulkanConfig.setSmartLeaves(value);
+                                        if (mc.renderGlobal != null) {
+                                            mc.renderGlobal.loadRenderers();
+                                        }
                                     }
                                 }),
                         new VCyclingOption("Smooth Lighting",

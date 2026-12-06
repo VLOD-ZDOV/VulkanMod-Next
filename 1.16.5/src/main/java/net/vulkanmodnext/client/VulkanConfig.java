@@ -133,6 +133,11 @@ public final class VulkanConfig {
             {"geometryBudgetMiB", "vulkanmodnext.geometryBudget"},
             {"vulkanDevice", "vulkanmodnext.vulkanDevice"},
             {"atlasPixelsSeen", "vulkanmodnext.atlasPixelsSeen"},
+            {"renderScale", "vulkanmodnext.renderScale"},
+            {"smartLeaves", "vulkanmodnext.smartLeaves"},
+            {"particleFrustumCull", "vulkanmodnext.particleFrustumCull"},
+            {"maxParticles", "vulkanmodnext.maxParticles"},
+            {"signTextDistance", "vulkanmodnext.signTextDistance"},
 
             // Everything below steers the terrain shader, which is already here:
             // the Vulkan half was ported whole and reads all of these, and the
@@ -303,6 +308,9 @@ public final class VulkanConfig {
         if ("materialTags".equals(setting.key) && before != get(setting.key)) {
             rebuildWorld("material tags");
         }
+        if ("smartLeaves".equals(setting.key) && before != get(setting.key)) {
+            rebuildWorld("smart leaves");
+        }
         if ("smartAnimations".equals(setting.key) && before == 0 && get(setting.key) != 0) {
             rebuildWorld("smart animations");
         }
@@ -326,6 +334,7 @@ public final class VulkanConfig {
     public static void setAll(Map<String, Integer> values) {
         int tagsBefore = get("materialTags");
         int smartBefore = get("smartAnimations");
+        int leavesBefore = get("smartLeaves");
         int extremeBefore = get("extremeRenderDistance");
         for (Map.Entry<String, Integer> entry : values.entrySet()) {
             Settings.Setting setting = find(entry.getKey());
@@ -339,8 +348,8 @@ public final class VulkanConfig {
         if (!Flight.asked()) {
             save();
         }
-        if (tagsBefore != get("materialTags")) {
-            rebuildWorld("material tags");
+        if (tagsBefore != get("materialTags") || leavesBefore != get("smartLeaves")) {
+            rebuildWorld(leavesBefore != get("smartLeaves") ? "smart leaves" : "material tags");
         } else if (smartBefore == 0 && on("smartAnimations")) {
             rebuildWorld("smart animations");
         }
@@ -352,6 +361,7 @@ public final class VulkanConfig {
     public static void reset() {
         int tagsBefore = get("materialTags");
         int smartBefore = get("smartAnimations");
+        int leavesBefore = get("smartLeaves");
         int extremeBefore = get("extremeRenderDistance");
         for (Settings.Setting setting : Settings.all()) {
             VALUES.put(setting.key, setting.fallback);
@@ -359,8 +369,8 @@ public final class VulkanConfig {
         // Smart animations only when switched on: a chunk built without its
         // record steps everything, so switching off needs nothing rebuilt, and
         // switching on saves nothing until the sections in view are rebuilt.
-        if (tagsBefore != get("materialTags")) {
-            rebuildWorld("material tags");
+        if (tagsBefore != get("materialTags") || leavesBefore != get("smartLeaves")) {
+            rebuildWorld(leavesBefore != get("smartLeaves") ? "smart leaves" : "material tags");
         } else if (smartBefore == 0 && on("smartAnimations")) {
             rebuildWorld("smart animations");
         }

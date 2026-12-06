@@ -560,7 +560,7 @@ public final class Settings {
                 + "nothing and shows nothing. On by default now that the list has been checked "
                 + "against the full scan over 16 500 layer passes with nothing missing; turn it "
                 + "off if a chunk ever stops being drawn.");
-        add("smartAnimations", Category.OPTIMIZATION, true, 0, 1, 0, true,
+        add("smartAnimations", Category.OPTIMIZATION, true, 0, 1, 1, true,
                 "Update only the animated block textures that are actually on screen. Vanilla "
                 + "uploads a new frame for every animated sprite in the atlas every tick, whether "
                 + "or not one block using it is in sight, and a modpack has hundreds. A chunk "
@@ -595,6 +595,19 @@ public final class Settings {
         add("vulkanWeather", Category.OPTIMIZATION, true, 0, 1, 1, true,
                 "The same for rain and snow. A separate switch from the one above so that "
                 + "either can be ruled out on its own.");
+        add("renderScale", Category.OPTIMIZATION, false, 50, 100, 100, true,
+                "Internal resolution used for drawing the world, in percent. HUD, chat and "
+                + "menus stay sharp at native resolution while lowering this cuts GPU pixel "
+                + "load.");
+        add("smartLeaves", Category.OPTIMIZATION, true, 0, 1, 0, true,
+                "Cull interior faces between adjacent leaf blocks even on Fancy graphics.");
+        add("particleFrustumCull", Category.OPTIMIZATION, true, 0, 1, 1, true,
+                "Skip rendering particles outside the camera view frustum.");
+        add("maxParticles", Category.OPTIMIZATION, false, 0, 4000, 0, true,
+                "Cap total active world particles. 0 leaves vanilla's limit.");
+        add("signTextDistance", Category.OPTIMIZATION, false, 0, 128, 32, true,
+                "Stop formatting and drawing text on signs beyond this distance in blocks. 0 "
+                + "draws all signs.");
         add("atlasPixelsSeen", Category.ADVANCED, false, 0, 65536, 0, true,
                 "Remembered, not set: how many pixels across the block atlas was last time. "
                 + "Packed chunk vertices turn themselves off for a pack whose atlas is larger "

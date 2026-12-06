@@ -78,6 +78,9 @@ public final class ParticleHooks {
                     builder.begin(7, DefaultVertexFormats.PARTICLE_POSITION_TEX_COLOR_LMAP);
                     building = true;
                     for (Particle particle : queue) {
+                        if (!ParticleCull.isVisible(particle)) {
+                            continue;
+                        }
                         particle.renderParticle(builder, viewer, partialTicks,
                                 rotX, rotXZ, rotZ, rotYZ, rotXY);
                     }
