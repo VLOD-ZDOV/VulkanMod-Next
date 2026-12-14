@@ -1,5 +1,6 @@
 {
   "key.categories.vulkanmodnext": "VulkanModNext",
+  "key.vulkanmodnext.settings": "Configurações do VulkanModNext",
   "key.vulkanmodnext.zoom": "Zoom",
   "vulkanmodnext.setting.ambientOcclusion.name": "Oclusão de Ambiente",
   "vulkanmodnext.setting.ambientOcclusion.desc": "O quanto um ponto é escurecido pelo pouco do seu entorno que ele consegue ver, em porcentagem. 0 é desligado. Cantos, a parte de baixo de saliências e a junção entre uma parede e um piso recebem uma sombra que o jogo não sabe expressar. Somente terreno, e calculada a partir do buffer de profundidade que este renderizador já tem.",

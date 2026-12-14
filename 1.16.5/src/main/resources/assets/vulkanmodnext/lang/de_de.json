@@ -1,5 +1,6 @@
 {
   "key.categories.vulkanmodnext": "VulkanModNext",
+  "key.vulkanmodnext.settings": "VulkanModNext-Einstellungen",
   "key.vulkanmodnext.zoom": "Zoom",
   "vulkanmodnext.setting.ambientOcclusion.name": "Ambient Occlusion",
   "vulkanmodnext.setting.ambientOcclusion.desc": "Wie stark ein Punkt abgedunkelt wird, je weniger von seiner Umgebung er sehen kann, in Prozent. 0 ist aus. Ecken, die Unterseiten von Überhängen und der Übergang zwischen Wand und Boden bekommen einen Schatten, den das Spiel nicht ausdrücken kann. Nur Terrain, berechnet aus dem Tiefenpuffer, den dieser Renderer ohnehin hat.",

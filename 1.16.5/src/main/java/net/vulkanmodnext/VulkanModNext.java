@@ -52,9 +52,8 @@ public class VulkanModNext {
         net.vulkanmodnext.client.UpdateCheck.start();
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(
                 new net.vulkanmodnext.client.UpdateNotice());
-        // Puts the settings under Mods -> VulkanMod -> Config, which is where a
-        // player already looks. A key binding is a second way in and can come
-        // later; this one needs nothing from them.
+        // Puts the settings under Mods -> VulkanMod -> Config, alongside the
+        // Video Settings button and F6 key binding for in-world access.
         ModLoadingContext.get().registerExtensionPoint(ExtensionPoint.CONFIGGUIFACTORY,
                 () -> (minecraft, parent) ->
                         new net.vulkanmodnext.client.gui.SettingsScreen(parent));
@@ -69,6 +68,10 @@ public class VulkanModNext {
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(
                 new net.vulkanmodnext.client.Zoom.Handler());
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(
+                new net.vulkanmodnext.client.SettingsKey.Handler());
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(
+                new net.vulkanmodnext.client.VideoSettingsButton());
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(
                 new net.vulkanmodnext.client.WorldDisplay.Handler());
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(
                 new net.vulkanmodnext.client.ExplosionParticles.Handler());
@@ -82,6 +85,7 @@ public class VulkanModNext {
         net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext.get().getModEventBus()
                 .addListener((net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent event) -> {
                     net.vulkanmodnext.client.Zoom.register();
+                    net.vulkanmodnext.client.SettingsKey.register();
                     // On the main thread: this may pull the render distance
                     // down and write options.txt, and the options belong to
                     // the thread that draws with them.

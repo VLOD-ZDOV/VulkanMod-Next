@@ -1,5 +1,6 @@
 {
   "key.categories.vulkanmodnext": "VulkanModNext",
+  "key.vulkanmodnext.settings": "VulkanModNext Settings",
   "key.vulkanmodnext.zoom": "Zoom",
   "vulkanmodnext.setting.ambientOcclusion.name": "Ambient Occlusion",
   "vulkanmodnext.setting.ambientOcclusion.desc": "How much a point is darkened by how little of its surroundings it can see, in percent. 0 is off. Corners, the undersides of overhangs and the join between a wall and a floor pick up shadow the game has no way to express. Terrain only, and worked out from the depth buffer this renderer already has.",

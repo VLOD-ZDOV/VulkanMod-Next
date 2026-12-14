@@ -1,5 +1,6 @@
 {
   "key.categories.vulkanmodnext": "VulkanModNext",
+  "key.vulkanmodnext.settings": "Paramètres VulkanModNext",
   "key.vulkanmodnext.zoom": "Zoom",
   "vulkanmodnext.setting.ambientOcclusion.name": "Occlusion ambiante",
   "vulkanmodnext.setting.ambientOcclusion.desc": "À quel point un point est assombri selon la faible part de son environnement qu'il peut voir, en pourcentage. 0 désactive l'effet. Les coins, le dessous des surplombs et la jonction entre un mur et un sol prennent une ombre que le jeu ne sait pas exprimer. Terrain uniquement, calculée à partir du tampon de profondeur dont ce moteur de rendu dispose déjà.",

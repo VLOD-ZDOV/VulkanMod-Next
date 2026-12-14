@@ -1,5 +1,6 @@
 {
   "key.categories.vulkanmodnext": "VulkanModNext",
+  "key.vulkanmodnext.settings": "VulkanModNext 设置",
   "key.vulkanmodnext.zoom": "变焦",
   "vulkanmodnext.setting.ambientOcclusion.name": "环境光遮蔽",
   "vulkanmodnext.setting.ambientOcclusion.desc": "一个点因为能看到的周围环境越少而被压暗的程度，以百分比计。0 为关闭。墙角、悬挑结构的底面以及墙与地面的交接处会出现游戏本身无法表现的阴影。仅作用于地形，并根据本渲染器已有的深度缓冲计算。",

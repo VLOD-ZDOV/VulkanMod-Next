@@ -1,5 +1,6 @@
 {
   "key.categories.vulkanmodnext": "VulkanModNext",
+  "key.vulkanmodnext.settings": "Настройки VulkanModNext",
   "key.vulkanmodnext.zoom": "Приближение",
   "vulkanmodnext.setting.ambientOcclusion.name": "Затенение окружения",
   "vulkanmodnext.setting.ambientOcclusion.desc": "Насколько точка затемняется из-за того, как мало её окружения она видит, в процентах. 0 — выключено. Углы, нижние стороны выступов и стык стены с полом получают тень, которую игра выразить не умеет. Только рельеф; считается по буферу глубины, который этот рендерер и так уже имеет.",

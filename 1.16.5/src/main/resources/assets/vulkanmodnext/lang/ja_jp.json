@@ -1,5 +1,6 @@
 {
   "key.categories.vulkanmodnext": "VulkanModNext",
+  "key.vulkanmodnext.settings": "VulkanModNext設定",
   "key.vulkanmodnext.zoom": "ズーム",
   "vulkanmodnext.setting.ambientOcclusion.name": "アンビエントオクルージョン",
   "vulkanmodnext.setting.ambientOcclusion.desc": "周囲がどれだけ見えないかに応じて、ある点がどれだけ暗くなるか（パーセント）。0でオフ。角、張り出しの裏側、壁と床の継ぎ目に、ゲーム本来では表現できない影がつく。地形のみが対象で、このレンダラーがすでに持っている深度バッファから計算される。",
