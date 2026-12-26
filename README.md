@@ -70,11 +70,14 @@ shrink as the window grows: at 1080p and thirty-two chunks this draws about five
 game's own rate, at 4K about three and a half.
 → [the numbers, at four screen sizes](BENCHMARKS.md) · [what shipped when](ROADMAP.md#done)
 
-**Full Compute Path Tracing (1.12.2).** Real primary rays via `VK_KHR_ray_query`,
-alpha-tested foliage shadows, Temporal ReSTIR DI for torches and lava, multi-bounce global
-illumination (1 to 6 bounces), world-locked water/ice/glass reflections and refractions,
-procedural sunlit clouds, Split Direct/Indirect SVGF denoising, and five curated looks
-(**Natural**, **Golden Hour**, **SEUS PTGI**, **Complementary**, **BSL Soft**).
+**Hardware Ray Tracing & Full Compute Path Tracing (RT cores).** Real hardware-accelerated
+ray tracing using GPU RT cores via `VK_KHR_acceleration_structure` (BLAS/TLAS) and
+`VK_KHR_ray_query` (not software or screen-space emulation; requires NVIDIA GeForce RTX 2000+,
+AMD Radeon RX 6000+ / RDNA2+, or Intel Arc). Includes alpha-tested foliage shadows, Temporal ReSTIR DI for
+torches and lava, multi-bounce global illumination (1 to 6 bounces), world-locked
+water/ice/glass reflections and refractions, procedural sunlit clouds, Split Direct/Indirect
+SVGF denoising, and five curated looks (**Natural**, **Golden Hour**, **SEUS PTGI**,
+**Complementary**, **BSL Soft**).
 
 <details>
 <summary><b>Screenshots (Full Path Tracing)</b> — click to expand</summary>
