@@ -731,6 +731,14 @@ public final class VulkanConfig {
     private static boolean vulkanWeather = DEF_VULKAN_WEATHER;
     private static int vulkanDevice = DEF_VULKAN_DEVICE;
     private static boolean rayTracing = DEF_RAY_TRACING;
+    private static boolean pathTracing = false;
+    private static int pathTracingBounces = 2;
+    private static int ptExposure = 100;
+    private static int ptGiStrength = 100;
+    private static boolean ptDenoiser = true;
+    private static boolean ptClouds = true;
+    private static int ptStyle = 0;
+    private static boolean ptNasaMode = false;
     private static boolean entityCapture = DEF_ENTITY_CAPTURE;
     private static int sunShadows = DEF_SUN_SHADOWS;
     private static int shadowSoftness = DEF_SHADOW_SOFTNESS;
@@ -1504,6 +1512,24 @@ public final class VulkanConfig {
                         + "what happened, and the structures cost video memory and build time "
                         + "whether or not anything is tracing against them. Takes effect on the "
                         + "next start.");
+        pathTracing = config.getBoolean("pathTracing", CATEGORY_ADVANCED, false,
+                "Render the world with a full compute Path Tracer (primary rays, multi-bounce GI, "
+                        + "real alpha-tested shadows, dielectric water/glass, and temporal accumulation). "
+                        + "Requires Terrain Acceleration Structures to be enabled. Takes effect immediately.");
+        pathTracingBounces = config.getInt("pathTracingBounces", CATEGORY_ADVANCED, 2, 1, 6,
+                "Maximum number of light bounces per ray in Full Path Tracing mode (1 to 6).");
+        ptExposure = config.getInt("ptExposure", CATEGORY_ADVANCED, 100, 50, 200,
+                "Exposure/brightness percentage in Full Path Tracing mode (50 to 200).");
+        ptGiStrength = config.getInt("ptGiStrength", CATEGORY_ADVANCED, 100, 0, 200,
+                "Indirect global illumination bounce strength percentage in Full Path Tracing mode (0 to 200).");
+        ptDenoiser = config.getBoolean("ptDenoiser", CATEGORY_ADVANCED, true,
+                "Enable SVGF edge-stopping wavelet denoiser in Full Path Tracing mode.");
+        ptClouds = config.getBoolean("ptClouds", CATEGORY_ADVANCED, true,
+                "Enable procedural volumetric-style clouds in Full Path Tracing mode.");
+        ptStyle = config.getInt("ptStyle", CATEGORY_ADVANCED, 0, 0, 4,
+                "Path Tracing visual style: 0=Natural, 1=Golden Hour, 2=SEUS PTGI, 3=Complementary, 4=BSL Soft.");
+        ptNasaMode = config.getBoolean("ptNasaMode", CATEGORY_ADVANCED, false,
+                "I have NASA PC: maxes out Path Tracing quality with 2 SPP, 6 full bounces without Russian Roulette, 6-octave clouds, 192-block RT reach, and 48-block light search.");
         vulkanDevice = config.getInt("vulkanDevice", CATEGORY_ADVANCED, DEF_VULKAN_DEVICE, -1, 7,
                 "Which GPU Vulkan renders on, by the number the log gives it. -1 chooses "
                         + "automatically, and automatic means the card OpenGL is already running "
@@ -2615,6 +2641,106 @@ public final class VulkanConfig {
         applySystemProperties();
     }
 
+    public static boolean isPathTracing() {
+        return pathTracing;
+    }
+
+    public static void setPathTracing(boolean value) {
+        pathTracing = value;
+        store(CATEGORY_ADVANCED, "pathTracing", value);
+        applySystemProperties();
+    }
+
+    public static int getPathTracingBounces() {
+        return pathTracingBounces;
+    }
+
+    public static void setPathTracingBounces(int value) {
+        pathTracingBounces = value < 1 ? 1 : (value > 6 ? 6 : value);
+        store(CATEGORY_ADVANCED, "pathTracingBounces", pathTracingBounces);
+        applySystemProperties();
+    }
+
+    public static int getPtExposure() {
+        return ptExposure;
+    }
+
+    public static void setPtExposure(int value) {
+        ptExposure = value < 50 ? 50 : (value > 200 ? 200 : value);
+        store(CATEGORY_ADVANCED, "ptExposure", ptExposure);
+        applySystemProperties();
+    }
+
+    public static int getPtGiStrength() {
+        return ptGiStrength;
+    }
+
+    public static void setPtGiStrength(int value) {
+        ptGiStrength = value < 0 ? 0 : (value > 200 ? 200 : value);
+        store(CATEGORY_ADVANCED, "ptGiStrength", ptGiStrength);
+        applySystemProperties();
+    }
+
+    public static boolean isPtDenoiser() {
+        return ptDenoiser;
+    }
+
+    public static void setPtDenoiser(boolean value) {
+        ptDenoiser = value;
+        store(CATEGORY_ADVANCED, "ptDenoiser", value);
+        applySystemProperties();
+    }
+
+    public static boolean isPtClouds() {
+        return ptClouds;
+    }
+
+    public static void setPtClouds(boolean value) {
+        ptClouds = value;
+        store(CATEGORY_ADVANCED, "ptClouds", value);
+        applySystemProperties();
+    }
+
+    public static int getPtStyle() {
+        return ptStyle;
+    }
+
+    public static void setPtStyle(int value) {
+        ptStyle = value < 0 ? 0 : (value > 4 ? 4 : value);
+        store(CATEGORY_ADVANCED, "ptStyle", ptStyle);
+        applySystemProperties();
+    }
+
+    public static boolean isPtNasaMode() {
+        return ptNasaMode;
+    }
+
+    public static void setPtNasaMode(boolean value) {
+        ptNasaMode = value;
+        store(CATEGORY_ADVANCED, "ptNasaMode", value);
+        if (value) {
+            setRayTracing(true);
+            setPathTracing(true);
+            setPathTracingBounces(6);
+            setPtDenoiser(true);
+            setPtClouds(true);
+            setPtGiStrength(125);
+            setRayTracingRadius(192);
+            setBlockLightRadius(48);
+        } else {
+            if (rayTracingRadius > 96) {
+                setRayTracingRadius(96);
+            }
+            if (pathTracingBounces > 3) {
+                setPathTracingBounces(2);
+            }
+            if (blockLightRadius > 24) {
+                setBlockLightRadius(24);
+            }
+            applySystemProperties();
+        }
+    }
+
     public static int getVulkanDevice() {
         return vulkanDevice;
     }
@@ -3040,6 +3166,14 @@ public final class VulkanConfig {
         publish("vulkanmodnext.framesInFlight", Integer.toString(framesInFlight));
         publish("vulkanmodnext.vulkanDevice", Integer.toString(vulkanDevice));
         publish("vulkanmodnext.rayTracing", Boolean.toString(rayTracing));
+        publish("vulkanmodnext.pathTracing", Boolean.toString(pathTracing));
+        publish("vulkanmodnext.pathTracingBounces", Integer.toString(pathTracingBounces));
+        publish("vulkanmodnext.ptExposure", Integer.toString(ptExposure));
+        publish("vulkanmodnext.ptGiStrength", Integer.toString(ptGiStrength));
+        publish("vulkanmodnext.ptDenoiser", Boolean.toString(ptDenoiser));
+        publish("vulkanmodnext.ptClouds", Boolean.toString(ptClouds));
+        publish("vulkanmodnext.ptStyle", Integer.toString(ptStyle));
+        publish("vulkanmodnext.ptNasaMode", Boolean.toString(ptNasaMode));
         // Read once, when the renderer's own classes load, and never again —
         // see DEF_COMPACT_VERTICES for why it cannot be moved after that.
         publish("vulkanmodnext.compactVertices", Boolean.toString(compactVertices));

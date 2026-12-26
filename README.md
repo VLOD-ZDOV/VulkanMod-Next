@@ -11,8 +11,8 @@
 </p>
 
 <p align="center">
-  <b>1.12.2</b> is the main release with all Vulkan effects and ray-traced shadows.<br>
-  <b>1.16.5</b> lives in <code>1.16.5/</code> with terrain, water, entities, particles, presets, and post-processing (ray tracing is not possible on this version).
+  <b>1.12.2</b> is the main release (0.11.0) with Vulkan rendering, ray-traced shadows, and Full Compute Path Tracing.<br>
+  <b>1.16.5</b> port is not ready for 0.11.0 yet (the older build in <code>1.16.5/</code> has terrain, water, entities, particles, presets, and post-processing without ray tracing).
 </p>
 
 <p align="center">
@@ -22,10 +22,6 @@
   <img src="https://img.shields.io/badge/Minecraft-1.16.5-brightgreen?style=flat" alt="Minecraft 1.16.5">
   <img src="https://img.shields.io/badge/licence-LGPL--3.0-blue?style=flat" alt="LGPL-3.0">
 </p>
-
-<!-- Add once the Modrinth project exists, with the real slug in place of vulkanmod-next:
-  <a href="https://modrinth.com/mod/vulkanmod-next"><img src="https://img.shields.io/modrinth/dt/vulkanmod-next?style=flat&logo=modrinth&label=Modrinth" alt="Modrinth"></a>
--->
 
 ---
 
@@ -74,6 +70,29 @@ shrink as the window grows: at 1080p and thirty-two chunks this draws about five
 game's own rate, at 4K about three and a half.
 → [the numbers, at four screen sizes](BENCHMARKS.md) · [what shipped when](ROADMAP.md#done)
 
+**Full Compute Path Tracing (1.12.2).** Real primary rays via `VK_KHR_ray_query`,
+alpha-tested foliage shadows, Temporal ReSTIR DI for torches and lava, multi-bounce global
+illumination (1 to 6 bounces), world-locked water/ice/glass reflections and refractions,
+procedural sunlit clouds, Split Direct/Indirect SVGF denoising, and five curated looks
+(**Natural**, **Golden Hour**, **SEUS PTGI**, **Complementary**, **BSL Soft**).
+
+<details>
+<summary><b>Screenshots (Full Path Tracing)</b> — click to expand</summary>
+
+<p align="center">
+  <img src="screenshots/pt-01.png" alt="Path Tracing 1"><br>
+  <img src="screenshots/pt-02.png" alt="Path Tracing 2"><br>
+  <img src="screenshots/pt-03.png" alt="Path Tracing 3"><br>
+  <img src="screenshots/pt-04.png" alt="Path Tracing 4"><br>
+  <img src="screenshots/pt-05.png" alt="Path Tracing 5"><br>
+  <img src="screenshots/pt-06.png" alt="Path Tracing 6"><br>
+  <img src="screenshots/pt-07.png" alt="Path Tracing 7"><br>
+  <img src="screenshots/pt-08.png" alt="Path Tracing 8"><br>
+  <img src="screenshots/pt-09.png" alt="Path Tracing 9">
+</p>
+
+</details>
+
 **Effects with a slider each.** Waves, reflections, refraction, bloom, occlusion, swaying
 grass, god rays, ray-traced shadows, a round sun and moon. Every one off by default, and
 every one a row in a menu rather than a zip to load — turning one on costs a frame, not a
@@ -95,8 +114,8 @@ a crash. → [when a pack fights back](ADVANCED.md#when-a-pack-fights-back)
 Open the menu at **Options → Video Settings → VulkanModNext Settings…**, or press **F6**.
 Every row states what it costs on your processor, your graphics card and in video memory
 separately, because which of the three you are short of decides whether a setting helps you
-at all. Eight presets do the choosing if you would rather not: **Stable**, **Beautiful**,
-**Golden Hour**, **Cold Front**, **Soft Film**, **Balanced**, **Performance**, and **Potato**.
+at all. Nine presets do the choosing if you would rather not: **Stable**, **Beautiful**,
+**I have NASA PC**, **Golden Hour**, **Cold Front**, **Soft Film**, **Balanced**, **Performance**, and **Potato**.
 
 ---
 
@@ -116,7 +135,10 @@ purpose rather than hoped for.
 ⚠️ untried — no reason it should not work, nobody has reported either way. If you are on one,
 a bug report with the diagnostics file is genuinely useful.
 
-❌ — macOS has no Vulkan driver of its own and is out of scope.
+❌ — macOS is out of scope. MoltenVK would supply the Vulkan half, but the frame sharing
+between the game's OpenGL context and the Vulkan renderer has no implementation there:
+Apple's OpenGL is frozen at 4.1 and never gained the external memory extensions this
+mod needs.
 
 ---
 

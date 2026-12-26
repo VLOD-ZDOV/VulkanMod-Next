@@ -89,6 +89,39 @@ final class VulkanOptions {
                                         VulkanPresets.beautiful(mc);
                                     }
                                 }),
+                        new VCyclingOption("Beautiful / RT Style",
+                                "Curated Path Tracing visual styles: Natural (true PBR), Golden Hour "
+                                        + "(warm honey sunlight & cozy GI), SEUS PTGI (realistic filmic "
+                                        + "contrast & neutral shadows), Complementary (vibrant vanilla+), "
+                                        + "and BSL Soft (gentle contrast & pastel horizon).",
+                                Cost.of(Level.NONE, Level.NONE, Level.NONE),
+                                "Applies immediately in Full Path Tracing.",
+                                VCyclingOption.Choices.of("Natural", "Golden Hour", "SEUS PTGI",
+                                        "Complementary", "BSL Soft"),
+                                new VCyclingOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getPtStyle();
+                                    }
+
+                                    @Override
+                                    public void set(int index) {
+                                        VulkanConfig.setPtStyle(index);
+                                    }
+                                }),
+                        new VActionOption("I have NASA PC",
+                                "Unlocks zero-compromise Path Tracing quality: enables every visual "
+                                        + "feature, Full Path Tracing at 2 samples per pixel, all 6 "
+                                        + "light bounces without Russian Roulette, 6-octave clouds, "
+                                        + "24-block local light range, 192-block RT reach, 48-block "
+                                        + "light search, and 16+ chunk view distance. Heavy GPU load!",
+                                Cost.of(Level.HIGH, Level.HIGH, Level.HIGH), "Apply",
+                                new VActionOption.Action() {
+                                    @Override
+                                    public void run() {
+                                        VulkanPresets.nasaPc(mc);
+                                    }
+                                }),
                         new VActionOption("Golden Hour",
                                 "A low sun, warm air, and everything the light passes through lit "
                                         + "from behind. Leans on the two things only a low sun can "
@@ -2927,6 +2960,148 @@ final class VulkanOptions {
                                     @Override
                                     public void set(boolean value) {
                                         VulkanConfig.setRayTracing(value);
+                                    }
+                                }),
+                        new VSwitchOption("Full Path Tracing",
+                                "Full Vulkan compute Path Tracer with primary rays, real alpha-tested "
+                                        + "foliage shadows, Temporal ReSTIR DI for torches and lava, "
+                                        + "multi-bounce global illumination, world-locked water/ice/glass "
+                                        + "reflections and refractions, and Split Direct/Indirect SVGF.",
+                                Cost.of(Level.NONE, Level.HIGH, Level.MEDIUM),
+                                "Needs Terrain Acceleration Structures.",
+                                new VSwitchOption.Access() {
+                                    @Override
+                                    public boolean get() {
+                                        return VulkanConfig.isPathTracing();
+                                    }
+
+                                    @Override
+                                    public void set(boolean value) {
+                                        VulkanConfig.setPathTracing(value);
+                                    }
+                                }),
+                        new VSwitchOption("I have NASA PC",
+                                "Unlocks zero-compromise Path Tracing quality: 2 samples per pixel "
+                                        + "every frame, all 6 light bounces with Russian Roulette "
+                                        + "disabled, 6-octave clouds, 24-block local light range, "
+                                        + "192-block RT reach, and 48-block light search. Heavy GPU load!",
+                                Cost.of(Level.NONE, Level.HIGH, Level.HIGH),
+                                "Applies immediately; turns on Full Path Tracing at max settings.",
+                                new VSwitchOption.Access() {
+                                    @Override
+                                    public boolean get() {
+                                        return VulkanConfig.isPtNasaMode();
+                                    }
+
+                                    @Override
+                                    public void set(boolean value) {
+                                        VulkanConfig.setPtNasaMode(value);
+                                    }
+                                }),
+                        new VCyclingOption("Path Tracing Style",
+                                "Curated grading and sky palettes for Full Path Tracing: Natural, "
+                                        + "Golden Hour, SEUS PTGI, Complementary, or BSL Soft.",
+                                Cost.of(Level.NONE, Level.NONE, Level.NONE),
+                                "Applies immediately in Path Tracing mode.",
+                                VCyclingOption.Choices.of("Natural", "Golden Hour", "SEUS PTGI",
+                                        "Complementary", "BSL Soft"),
+                                new VCyclingOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getPtStyle();
+                                    }
+
+                                    @Override
+                                    public void set(int index) {
+                                        VulkanConfig.setPtStyle(index);
+                                    }
+                                }),
+                        new VRangeOption("Path Tracing Bounces",
+                                "How many indirect light bounces each path traces (1 to 6). Higher "
+                                        + "values carry bounced sunlight and torchlight deeper into "
+                                        + "caves, interiors, and around corners at extra GPU cost.",
+                                Cost.of(Level.NONE, Level.HIGH, Level.NONE),
+                                "Applies immediately in Path Tracing mode.",
+                                1, 6, 1, "", "1",
+                                new VRangeOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getPathTracingBounces();
+                                    }
+
+                                    @Override
+                                    public void set(int value) {
+                                        VulkanConfig.setPathTracingBounces(value);
+                                    }
+                                }),
+                        new VRangeOption("PT Exposure",
+                                "Overall brightness in Full Path Tracing mode before PBR Neutral "
+                                        + "tonemapping. Lower it if sand or snow looks bright, raise "
+                                        + "it for brighter nights and caves.",
+                                Cost.of(Level.NONE, Level.NONE, Level.NONE),
+                                "Applies immediately in Path Tracing mode.",
+                                50, 200, 5, "%", "50%",
+                                new VRangeOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getPtExposure();
+                                    }
+
+                                    @Override
+                                    public void set(int value) {
+                                        VulkanConfig.setPtExposure(value);
+                                    }
+                                }),
+                        new VRangeOption("PT GI Strength",
+                                "Multiplier for reconstructed multi-bounce indirect light and color "
+                                        + "bleeding in Full Path Tracing mode. Set to 0% to skip "
+                                        + "indirect bounces completely for maximum FPS.",
+                                Cost.of(Level.NONE, Level.NONE, Level.NONE),
+                                "Applies immediately in Path Tracing mode.",
+                                0, 200, 10, "%", "OFF",
+                                new VRangeOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getPtGiStrength();
+                                    }
+
+                                    @Override
+                                    public void set(int value) {
+                                        VulkanConfig.setPtGiStrength(value);
+                                    }
+                                }),
+                        new VSwitchOption("PT SVGF Denoiser",
+                                "Split Direct/Indirect edge-stopping A-Trous wavelet denoiser: keeps "
+                                        + "direct shadows and water reflections razor-sharp while "
+                                        + "smoothing multi-bounce GI without blurring block pixels.",
+                                Cost.of(Level.NONE, Level.MEDIUM, Level.LOW),
+                                "Applies immediately in Path Tracing mode.",
+                                new VSwitchOption.Access() {
+                                    @Override
+                                    public boolean get() {
+                                        return VulkanConfig.isPtDenoiser();
+                                    }
+
+                                    @Override
+                                    public void set(boolean value) {
+                                        VulkanConfig.setPtDenoiser(value);
+                                    }
+                                }),
+                        new VSwitchOption("PT Clouds",
+                                "Procedural sunlit 2D Simplex clouds with silver-lining scattering "
+                                        + "in the Full Path Tracing sky (upgraded to 6 octaves in "
+                                        + "I have NASA PC mode).",
+                                Cost.of(Level.NONE, Level.LOW, Level.NONE),
+                                "Applies immediately in Path Tracing mode.",
+                                new VSwitchOption.Access() {
+                                    @Override
+                                    public boolean get() {
+                                        return VulkanConfig.isPtClouds();
+                                    }
+
+                                    @Override
+                                    public void set(boolean value) {
+                                        VulkanConfig.setPtClouds(value);
                                     }
                                 }),
                         new VRangeOption("Ray Traced Sun Shadows",

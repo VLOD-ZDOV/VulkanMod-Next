@@ -30,7 +30,7 @@ public abstract class EntityBrightnessMixin {
 
     @Inject(method = "getBrightnessForRender", at = @At("RETURN"), cancellable = true)
     private void vulkanmodnext$addDynamicLight(CallbackInfoReturnable<Integer> cir) {
-        if (!VulkanConfig.isDynamicLights()) {
+        if (!VulkanConfig.isDynamicLights() && !VulkanConfig.isPathTracing()) {
             return;
         }
         Entity self = (Entity) (Object) this;

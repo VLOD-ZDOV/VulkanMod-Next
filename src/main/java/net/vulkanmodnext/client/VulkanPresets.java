@@ -294,6 +294,25 @@ public final class VulkanPresets {
     }
 
     /**
+     * Zero-compromise maximum visuals preset: turns on every graphics feature,
+     * Full Path Tracing, 2 SPP, 6 full bounces without Russian Roulette, 6-octave
+     * clouds, 192-block RT reach, and full traced lighting.
+     */
+    public static void nasaPc(Minecraft mc) {
+        beautiful(mc);
+        VulkanConfig.setRenderScale(100);
+        VulkanConfig.setSunShadows(100);
+        VulkanConfig.setTracedLights(4);
+        VulkanConfig.setTracedBlockLight(100);
+        VulkanConfig.setTemporalAccumulation(85);
+        VulkanConfig.setPtNasaMode(true);
+        if (mc != null && mc.gameSettings != null && mc.gameSettings.renderDistanceChunks < 16) {
+            mc.gameSettings.renderDistanceChunks = 16;
+            mc.gameSettings.saveOptions();
+        }
+    }
+
+    /**
      * Low sun, warm air, everything the light passes through lit from behind.
      *
      * The three looks below exist because one preset called "Beautiful" cannot

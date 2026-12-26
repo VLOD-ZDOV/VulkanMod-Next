@@ -147,8 +147,19 @@ public final class VulkanContextImpl implements VulkanBridge {
      * see it — so a driver that honours the rule literally would have drawn
      * every chunk at the origin with nothing anywhere saying why.
      */
+    private boolean shaderInt64Enabled;
+    private boolean computeQueueCapable;
+
     public boolean canDrawIndirectFirstInstance() {
         return drawIndirectFirstInstance;
+    }
+
+    boolean isComputeCapable() {
+        return computeQueueCapable;
+    }
+
+    boolean isPathTracingCapable() {
+        return isRayTracingActive() && shaderInt64Enabled && computeQueueCapable;
     }
 
     @Override
@@ -529,12 +540,33 @@ public final class VulkanContextImpl implements VulkanBridge {
         vkGetPhysicalDeviceQueueFamilyProperties(device, count, null);
         VkQueueFamilyProperties.Buffer families = VkQueueFamilyProperties.malloc(count.get(0), stack);
         vkGetPhysicalDeviceQueueFamilyProperties(device, count, families);
+        int graphicsOnly = -1;
         for (int i = 0; i < families.capacity(); i++) {
-            if ((families.get(i).queueFlags() & VK_QUEUE_GRAPHICS_BIT) != 0) {
-                return i;
+            int flags = families.get(i).queueFlags();
+            if ((flags & VK_QUEUE_GRAPHICS_BIT) != 0) {
+                if ((flags & VK_QUEUE_COMPUTE_BIT) != 0) {
+                    return i;
+                }
+                if (graphicsOnly < 0) {
+                    graphicsOnly = i;
+                }
             }
         }
-        return -1;
+        return graphicsOnly;
+    }
+
+    private boolean queueSupportsCompute(VkPhysicalDevice device, int familyIndex, MemoryStack stack) {
+        if (familyIndex < 0) {
+            return false;
+        }
+        IntBuffer count = stack.mallocInt(1);
+        vkGetPhysicalDeviceQueueFamilyProperties(device, count, null);
+        if (familyIndex >= count.get(0)) {
+            return false;
+        }
+        VkQueueFamilyProperties.Buffer families = VkQueueFamilyProperties.malloc(count.get(0), stack);
+        vkGetPhysicalDeviceQueueFamilyProperties(device, count, families);
+        return (families.get(familyIndex).queueFlags() & VK_QUEUE_COMPUTE_BIT) != 0;
     }
 
     VkPhysicalDevice getPhysicalDevice() {
@@ -713,6 +745,10 @@ public final class VulkanContextImpl implements VulkanBridge {
             rayTracingStatus = "driver does not offer buffer device addresses";
             return;
         }
+        if (!queueSupportsCompute(physicalDevice, graphicsQueueFamily, stack)) {
+            rayTracingStatus = "graphics queue family lacks compute support for acceleration structures";
+            return;
+        }
         rayQuerySupported = rqFeatures.rayQuery()
                 && hasDeviceExtension(stack, RAY_QUERY_EXTENSION);
         rayTracingEnabled = true;
@@ -786,6 +822,8 @@ public final class VulkanContextImpl implements VulkanBridge {
             VkPhysicalDeviceFeatures available = VkPhysicalDeviceFeatures.malloc(stack);
             vkGetPhysicalDeviceFeatures(physicalDevice, available);
             this.multiDrawIndirect = available.multiDrawIndirect();
+            this.shaderInt64Enabled = available.shaderInt64();
+            this.computeQueueCapable = queueSupportsCompute(physicalDevice, graphicsQueueFamily, stack);
             // -Dvulkanmodnext.noIndirectFirstInstance=true takes the fallback on
             // a card that does not need it — the only way that path ever runs
             // on the machines this is developed on.
@@ -799,10 +837,14 @@ public final class VulkanContextImpl implements VulkanBridge {
                 LOGGER.warn("This driver cannot draw more than one indirect command at a time; "
                         + "terrain chunks will be drawn one command each");
             }
+            if (!shaderInt64Enabled) {
+                LOGGER.warn("Driver lacks shaderInt64; compute path tracing will remain disabled");
+            }
             VkPhysicalDeviceFeatures features = VkPhysicalDeviceFeatures.calloc(stack)
                     .robustBufferAccess(true)
                     .multiDrawIndirect(multiDrawIndirect)
-                    .drawIndirectFirstInstance(drawIndirectFirstInstance);
+                    .drawIndirectFirstInstance(drawIndirectFirstInstance)
+                    .shaderInt64(shaderInt64Enabled);
 
             VkDeviceCreateInfo deviceInfo = VkDeviceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)

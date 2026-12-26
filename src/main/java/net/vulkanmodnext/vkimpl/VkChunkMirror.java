@@ -5,6 +5,7 @@ import org.apache.logging.log4j.Logger;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.KHRAccelerationStructure;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -1188,21 +1189,39 @@ final class VkChunkMirror {
             return;
         }
         boolean hasCopies = pendingCopyCount != 0 || pendingMaterialCopyCount != 0;
+        boolean rtEnabled = ctx.isRayTracingEnabled();
         try (MemoryStack stack = stackPush()) {
             if (hasCopies) {
                 // Previous frames submitted earlier on this queue may still be
-                // fetching vertex/material data from offsets reused in place.
-                vkCmdPipelineBarrier(uploadCommandBuffer, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                // fetching vertex/material data from offsets reused in place
+                // (vertex input, BLAS builds, and PT compute BDA reads).
+                int srcStages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+                if (rtEnabled) {
+                    srcStages |= KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                    if (ctx.isComputeCapable()) {
+                        srcStages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                    }
+                }
+                vkCmdPipelineBarrier(uploadCommandBuffer, srcStages,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, null);
             }
             emitPendingCopies();
+            int dstStages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+            int dstAccess = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+            if (rtEnabled) {
+                dstStages |= KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                dstAccess |= VK_ACCESS_SHADER_READ_BIT;
+                if (ctx.isComputeCapable()) {
+                    dstStages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                }
+            }
             VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
             barrier.get(0)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
                     .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
-                    .dstAccessMask(VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+                    .dstAccessMask(dstAccess);
             vkCmdPipelineBarrier(uploadCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, barrier, null, null);
+                    dstStages, 0, barrier, null, null);
             check(vkEndCommandBuffer(uploadCommandBuffer), "vkEndCommandBuffer(VBO uploads)");
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
@@ -2102,11 +2121,16 @@ final class VkChunkMirror {
         // second. Copying that much reads off the end of a buffer on the card.
         long keep = oldBuffer == 0 ? 0L : Math.min(nextGeometryOffset / VertexLayout.stride(), materialCapacity);
         try (MemoryStack stack = stackPush()) {
+            int matUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            boolean matBda = ctx.isRayTracingEnabled();
+            if (matBda) {
+                matUsage |= org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            }
             VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(required)
-                    .usage(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-                            | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+                    .usage(matUsage)
                     .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
             LongBuffer pBuffer = stack.mallocLong(1);
             check(vkCreateBuffer(device(), info, null, pBuffer), "vkCreateBuffer(chunk materials)");
@@ -2120,6 +2144,12 @@ final class VkChunkMirror {
                         .allocationSize(req.size())
                         .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                if (matBda) {
+                    alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.calloc(stack)
+                            .sType(org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+                            .flags(org.lwjgl.vulkan.VK12.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
+                            .address());
+                }
                 LongBuffer pMemory = stack.mallocLong(1);
                 int allocated = vkAllocateMemory(device(), alloc, null, pMemory);
                 if (allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY

@@ -1,0 +1,218 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform PTUniforms {
+    mat4 invMvp;
+    mat4 mvp;
+    mat4 prevMvp;
+    vec4 cameraDelta;
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 skyZenith;
+    vec4 skyHorizon;
+    vec4 fogParams;
+    uvec4 params;
+    vec4 ptTuning;
+    vec4 lightInfo;
+    vec4 lights[32];
+    vec4 worldPhase;
+    vec4 materialSprites[16];
+} u;
+
+layout(set = 0, binding = 1) uniform sampler2D currRadiance;
+layout(set = 0, binding = 2) uniform sampler2D currAlbedo;
+layout(set = 0, binding = 3) uniform sampler2D currNormalDepth;
+layout(set = 0, binding = 4) uniform sampler2D currDepth;
+layout(set = 0, binding = 5) uniform sampler2D histRadiance;
+layout(set = 0, binding = 6) uniform sampler2D histNormalDepth;
+layout(set = 0, binding = 7) uniform sampler2D histMoments;
+
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D outHistory;
+layout(set = 0, binding = 9, rg16f)   uniform writeonly image2D outMoments;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D outSvgPing;
+layout(set = 0, binding = 11) uniform sampler2D currIndirect;
+layout(set = 0, binding = 12) uniform sampler2D histIndirect;
+layout(set = 0, binding = 13, rgba16f) uniform writeonly image2D outIndHistory;
+layout(set = 0, binding = 14, rgba16f) uniform writeonly image2D outIndSvgPing;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 sanitize(vec3 c) {
+    return vec3(
+        (isnan(c.r) || isinf(c.r)) ? 0.0 : max(c.r, 0.0),
+        (isnan(c.g) || isinf(c.g)) ? 0.0 : max(c.g, 0.0),
+        (isnan(c.b) || isinf(c.b)) ? 0.0 : max(c.b, 0.0)
+    );
+}
+
+bool tapConsistent(vec3 currN, float expectedPrevT, vec4 prevND, bool isSpecular) {
+    if (prevND.w <= 0.0) return false;
+    float normThresh = isSpecular ? 0.92 : 0.88;
+    if (dot(currN, prevND.xyz) < normThresh) return false;
+    // Compare both depths in the previous camera's coordinate space so camera motion
+    // never falsely rejects close surfaces or accepts parallax-shifted distant surfaces.
+    float depthDiff = abs(expectedPrevT - prevND.w) / max(expectedPrevT, 0.25);
+    return depthDiff < 0.05;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u.params.xy);
+    if (px.x >= size.x || px.y >= size.y) {
+        return;
+    }
+
+    vec3 currRad = sanitize(texelFetch(currRadiance, px, 0).rgb);
+    vec3 currInd = sanitize(texelFetch(currIndirect, px, 0).rgb);
+    vec4 albSample = texelFetch(currAlbedo, px, 0);
+    bool isSpecular = (albSample.a < -0.5);
+    vec4 ndSample = texelFetch(currNormalDepth, px, 0);
+    float vkDepth = texelFetch(currDepth, px, 0).r;
+
+    vec3 currN = ndSample.xyz;
+    float currT = ndSample.w;
+
+    // Sky pixel: rock-steady, no reprojection needed
+    if (currT < 0.0 || vkDepth >= 0.99999) {
+        imageStore(outHistory, px, vec4(currRad, 1.0));
+        imageStore(outIndHistory, px, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(outMoments, px, vec4(0.0));
+        imageStore(outSvgPing, px, vec4(currRad, 0.0));
+        imageStore(outIndSvgPing, px, vec4(0.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 worldW = u.invMvp * vec4(ndc, vkDepth, 1.0);
+    vec3 hitPos = worldW.xyz / worldW.w;
+
+    vec3 prevPos = hitPos + u.cameraDelta.xyz;
+    float expectedPrevT = length(prevPos);
+    vec4 prevClip = u.prevMvp * vec4(prevPos, 1.0);
+    vec2 prevNdc = prevClip.xy / max(prevClip.w, 1e-5);
+    vec2 prevUv = prevNdc * 0.5 + 0.5;
+
+    float currL = luma(currRad + currInd * u.ptTuning.z);
+    vec2 currMom = vec2(currL, currL * currL);
+
+    vec3 accumDirect = currRad;
+    vec3 accumInd = currInd;
+    vec2 moments = currMom;
+    float directHistLen = 1.0;
+    float indHistLen = 1.0;
+
+    bool inBounds = (u.params.z > 0u)
+            && prevClip.w > 0.0
+            && all(greaterThanEqual(prevUv, vec2(0.0)))
+            && all(lessThanEqual(prevUv, vec2(1.0)));
+
+    if (inBounds) {
+        vec2 prevCoord = prevUv * vec2(size) - 0.5;
+        ivec2 basePx = ivec2(floor(prevCoord));
+        vec2 f = fract(prevCoord);
+        float bw[4] = float[4](
+            (1.0 - f.x) * (1.0 - f.y),
+            f.x * (1.0 - f.y),
+            (1.0 - f.x) * f.y,
+            f.x * f.y
+        );
+        ivec2 offs[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+        vec3 sumHistD = vec3(0.0);
+        vec3 sumHistI = vec3(0.0);
+        vec2 sumMom = vec2(0.0);
+        float sumLenD = 0.0;
+        float sumLenI = 0.0;
+        float sumW = 0.0;
+
+        for (int i = 0; i < 4; i++) {
+            ivec2 tp = basePx + offs[i];
+            if (tp.x < 0 || tp.y < 0 || tp.x >= size.x || tp.y >= size.y) continue;
+            vec4 pND = texelFetch(histNormalDepth, tp, 0);
+            if (tapConsistent(currN, expectedPrevT, pND, isSpecular)) {
+                vec4 pH = texelFetch(histRadiance, tp, 0);
+                // Sign of historyLen encodes surface class (+ = diffuse, - = specular):
+                // strictly prevents water/glass and diffuse terrain from exchanging history!
+                bool prevIsSpecular = (pH.a < 0.0);
+                if (prevIsSpecular != isSpecular) continue;
+                vec4 pI = texelFetch(histIndirect, tp, 0);
+                vec2 pM = texelFetch(histMoments, tp, 0).rg;
+                float w = bw[i];
+                sumHistD += sanitize(pH.rgb) * w;
+                sumHistI += sanitize(pI.rgb) * w;
+                sumMom   += max(pM, vec2(0.0)) * w;
+                sumLenD  += max(abs(pH.a), 1.0) * w;
+                sumLenI  += max(pI.a, 1.0) * w;
+                sumW     += w;
+            }
+        }
+
+        if (sumW > 0.01) {
+            vec3 prevDirRgb = sumHistD / sumW;
+            vec3 prevIndRgb = sumHistI / sumW;
+            vec2 prevMom = sumMom / sumW;
+            float prevLenD = sumLenD / sumW;
+            float prevLenI = sumLenI / sumW;
+
+            // Soft firefly clamp on indirect GI spikes
+            float prevIndLum = max(luma(prevIndRgb), 0.12);
+            float currIndLum = luma(currInd);
+            if (currIndLum > prevIndLum * 7.0 + 2.5) {
+                currInd *= (prevIndLum * 7.0 + 2.5) / currIndLum;
+            }
+
+            // Split Direct / Specular / Indirect history lengths:
+            // - Specular (water/glass): ultra-responsive (4 moving / 12 static) -> zero trails
+            // - Direct (sun + ReSTIR torches): responsive (10 frames) -> crisp moving torch shadows
+            // - Indirect GI (2..6 bounces): deep (48 frames) -> ultra-smooth noise-free multi-bounce GI
+            float camMoved = length(u.cameraDelta.xyz);
+            float maxHistD = isSpecular ? (camMoved > 0.005 ? 4.0 : 12.0) : 12.0;
+            float minAlphaD = isSpecular ? (camMoved > 0.005 ? 0.25 : 0.10) : 0.09;
+            directHistLen = min(prevLenD + 1.0, maxHistD);
+            float alphaD = max(minAlphaD, 1.0 / directHistLen);
+
+            indHistLen = min(prevLenI + 1.0, 48.0);
+            float alphaI = max(u.ptTuning.w, 1.0 / indHistLen);
+            float alphaM = max(0.12, 1.0 / indHistLen);
+
+            accumDirect = mix(prevDirRgb, currRad, alphaD);
+            accumInd = mix(prevIndRgb, currInd, alphaI);
+            moments = mix(prevMom, currMom, alphaM);
+        }
+    }
+
+    float variance = max(0.0, moments.y - moments.x * moments.x);
+    if (indHistLen < 5.0) {
+        float lm1 = 0.0;
+        float lm2 = 0.0;
+        float wSum = 0.0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                ivec2 sp = clamp(px + ivec2(dx, dy), ivec2(0), size - 1);
+                bool sIsSpec = (texelFetch(currAlbedo, sp, 0).a < -0.5);
+                if (sIsSpec != isSpecular) continue;
+                vec4 sND = texelFetch(currNormalDepth, sp, 0);
+                if (sND.w > 0.0 && dot(currN, sND.xyz) > 0.86 && abs(currT - sND.w) / max(currT, 0.25) < 0.10) {
+                    float sL = luma(sanitize(texelFetch(currRadiance, sp, 0).rgb + texelFetch(currIndirect, sp, 0).rgb));
+                    lm1 += sL;
+                    lm2 += sL * sL;
+                    wSum += 1.0;
+                }
+            }
+        }
+        float meanL = lm1 / max(wSum, 1.0);
+        float spatialVar = max(0.0, lm2 / max(wSum, 1.0) - meanL * meanL);
+        variance = max(variance, spatialVar * 1.6);
+    }
+
+    float signedHistLen = isSpecular ? -directHistLen : directHistLen;
+    imageStore(outHistory, px, vec4(accumDirect, signedHistLen));
+    imageStore(outIndHistory, px, vec4(accumInd, indHistLen));
+    imageStore(outMoments, px, vec4(moments, 0.0, 0.0));
+    imageStore(outSvgPing, px, vec4(accumDirect, variance));
+    imageStore(outIndSvgPing, px, vec4(accumInd, variance));
+}

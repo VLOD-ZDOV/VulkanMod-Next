@@ -170,6 +170,14 @@ void main() {
     // fade towards a colour brighter than nothing without lighting the fog up.
     bool glint = draw.params.w > 0.5;
     vec3 shaded = glint ? tinted : tinted * texture(lightmap, light).rgb;
+#ifdef CREATURE_PASS
+    if (!glint && frame.lightInfo.w > 0.5) {
+        // Only in PT mode: compress vanilla lightmap's bright zero-light floor so mobs in
+        // pitch darkness blend naturally with dark PT terrain (leaves non-PT/RT untouched).
+        float darkDim = mix(0.24, 1.0, smoothstep(0.04, 0.26, max(light.x, light.y)));
+        shaded *= darkDim;
+    }
+#endif
     int mode = int(frame.fogColor.a + 0.5);
     if (mode != 0) {
         shaded = mix(glint ? vec3(0.0) : frame.fogColor.rgb, shaded,
@@ -178,10 +186,15 @@ void main() {
     // Premultiplied, like the translucent terrain drawn in the same pass and
     // for the same reason: this target is blended over the game's frame a
     // second time, and only colour carrying its own coverage survives that.
-    outColor = vec4(shaded * texel.a, texel.a);
+    // Opaque creatures are drawn without blending in vanilla (alpha-tested only),
+    // so force alpha=1.0 after alpha-test to prevent semi-transparent mobs.
 #ifdef CREATURE_PASS
+    float outAlpha = glint ? texel.a : 1.0;
+    outColor = vec4(shaded * outAlpha, outAlpha);
     // Mirror opaque creatures into colorImage so water refraction sees submerged
     // entities and post-pass occlusion never reads background grass/leaves alpha.
     outScene = glint ? vec4(shaded * texel.a, 0.0) : vec4(shaded, 0.24);
+#else
+    outColor = vec4(shaded * texel.a, texel.a);
 #endif
 }

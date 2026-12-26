@@ -141,7 +141,8 @@ public final class DynamicLights {
         originX = viewX;
         originY = viewY;
         originZ = viewZ;
-        if (!VulkanConfig.isDynamicLights()) {
+        boolean pathTracing = VulkanConfig.isPathTracing();
+        if (!VulkanConfig.isDynamicLights() && !pathTracing) {
             return;
         }
         Minecraft mc = Minecraft.getMinecraft();
@@ -151,7 +152,7 @@ public final class DynamicLights {
         frames++;
         // Read once per frame: a setting change takes effect on the next frame
         // rather than partway through a list.
-        double radius = VulkanConfig.getDynamicLightDistance();
+        double radius = Math.max(VulkanConfig.getDynamicLightDistance(), pathTracing ? 24.0 : 0.0);
         double radiusSq = radius * radius;
         // Where the entities are being drawn, not where they were at the last
         // tick. The camera position handed in above is vanilla's own
@@ -198,8 +199,9 @@ public final class DynamicLights {
         // them already, correctly and completely flatly; what putting them here
         // buys is that they can be traced, and a room lit by a torch on one
         // wall stops looking exactly like a room lit by a torch on the other.
-        int blockRadius = VulkanConfig.getTracedBlockLight() > 0
-                ? VulkanConfig.getBlockLightRadius() : 0;
+        int blockRadius = pathTracing
+                ? Math.max(VulkanConfig.getBlockLightRadius(), 24)
+                : (VulkanConfig.getTracedBlockLight() > 0 ? VulkanConfig.getBlockLightRadius() : 0);
         BlockLightSources.update(viewX, viewY, viewZ, blockRadius);
         float[] blocks = BlockLightSources.values();
         for (int i = 0; i < BlockLightSources.count(); i++) {
@@ -268,9 +270,11 @@ public final class DynamicLights {
         double dx0 = x - originX;
         double dy0 = y - originY;
         double dz0 = z - originZ;
+        boolean pt = VulkanConfig.isPathTracing();
         for (int i = 0; i < count; i++) {
             int base = i * 4;
-            float maxReach = LIGHTS[base + 3] - best;
+            float srcLevel = LIGHTS[base + 3];
+            float maxReach = pt ? Math.min(srcLevel, 11.5f) : (srcLevel - best);
             if (maxReach <= 0.0f) {
                 continue;
             }
@@ -281,7 +285,15 @@ public final class DynamicLights {
             if (distSq >= (double) maxReach * maxReach) {
                 continue;
             }
-            float level = (float) (LIGHTS[base + 3] - Math.sqrt(distSq));
+            float dist = (float) Math.sqrt(distSq);
+            float level;
+            if (pt) {
+                // Match PT's quadratic local-light falloff so mobs aren't lit far beyond nearby blocks
+                float win = Math.max(0.0f, 1.0f - dist / maxReach);
+                level = srcLevel * win * win;
+            } else {
+                level = srcLevel - dist;
+            }
             if (level > best) {
                 best = level;
             }
@@ -303,7 +315,7 @@ public final class DynamicLights {
      * @return the coordinate unchanged when nothing here is brighter
      */
     public static int applyTo(int packed, double x, double y, double z) {
-        if (count == 0 || !VulkanConfig.isDynamicLights()) {
+        if (count == 0 || (!VulkanConfig.isDynamicLights() && !VulkanConfig.isPathTracing())) {
             return packed;
         }
         int dynamic = levelAt(x, y, z);

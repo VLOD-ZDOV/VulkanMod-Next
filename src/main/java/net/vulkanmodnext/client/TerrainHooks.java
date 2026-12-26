@@ -539,6 +539,7 @@ public final class TerrainHooks {
                 bridge.updateSun(SUN);
                 bridge.updateWeather(rainStrength(mc),
                         mc.world == null ? 63 : mc.world.getSeaLevel());
+                updateCameraSubmerged(mc, viewX, viewY, viewZ);
                 captureClouds(mc);
                 if (lightmapColors != null) {
                     checkLightmapStillOurs();
@@ -778,6 +779,28 @@ public final class TerrainHooks {
      * would be the one place that choice leaked. The same call the game's own
      * rain uses, so the two cannot disagree.
      */
+    private static boolean lastCameraInWater;
+
+    private static void updateCameraSubmerged(Minecraft mc, double viewX, double viewY, double viewZ) {
+        boolean submerged = false;
+        if (mc != null && mc.world != null && mc.getRenderViewEntity() != null) {
+            try {
+                // Exact eye viewpoint (includes eyeHeight, sneak, third-person) so stepping
+                // into shallow water never triggers underwater fog.
+                net.minecraft.block.state.IBlockState eyeState =
+                        net.minecraft.client.renderer.ActiveRenderInfo.getBlockStateAtEntityViewpoint(
+                                mc.world, mc.getRenderViewEntity(), mc.getRenderPartialTicks());
+                submerged = eyeState.getMaterial() == net.minecraft.block.material.Material.WATER;
+            } catch (Throwable ignored) {
+                submerged = false;
+            }
+        }
+        if (submerged != lastCameraInWater) {
+            lastCameraInWater = submerged;
+            System.setProperty("vulkanmodnext.cameraInWater", submerged ? "true" : "false");
+        }
+    }
+
     private static float rainStrength(Minecraft mc) {
         if (mc.world == null) {
             return 0.0f;

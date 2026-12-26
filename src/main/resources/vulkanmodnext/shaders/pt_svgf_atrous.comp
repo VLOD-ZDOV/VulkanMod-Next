@@ -1,0 +1,228 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform AtrousPush {
+    int stepSize;
+    int isFinal;
+} pc;
+
+layout(set = 0, binding = 0, std140) uniform PTUniforms {
+    mat4 invMvp;
+    mat4 mvp;
+    mat4 prevMvp;
+    vec4 cameraDelta;
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 skyZenith;
+    vec4 skyHorizon;
+    vec4 fogParams;
+    uvec4 params;
+    vec4 ptTuning;
+    vec4 lightInfo;
+    vec4 lights[32];
+    vec4 worldPhase;
+    vec4 materialSprites[16];
+} u;
+
+layout(set = 0, binding = 1) uniform sampler2D inFiltered;      // rgb = direct radiance, a = variance
+layout(set = 0, binding = 2) uniform sampler2D currAlbedo;      // rgb = albedo, a = emissiveTag (< -0.5 specular)
+layout(set = 0, binding = 3) uniform sampler2D currNormalDepth; // xyz = normal, w = distance (<0 sky)
+
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D outFiltered;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D outFinal;
+layout(set = 0, binding = 6) uniform sampler2D inIndFiltered;   // rgb = indirect GI radiance, a = variance
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D outIndFiltered;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Khronos PBR Neutral Tonemapper: preserves sand/snow texture detail and true colors without highlight washout
+vec3 pbrNeutralTonemap(vec3 color) {
+    const float startCompression = 0.8 - 0.04;
+    const float desaturation = 0.15;
+    float x = min(color.r, min(color.g, color.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    color = max(color - offset, vec3(0.0));
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < startCompression) {
+        return color;
+    }
+    const float d = 1.0 - startCompression;
+    float newPeak = 1.0 - d * d / (peak + d - startCompression);
+    color *= newPeak / peak;
+    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return mix(color, vec3(newPeak), g);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+// Unified tonemap + style grading shared by sky and terrain so water reflections match the sky.
+vec3 applyStyleAndTonemap(vec3 hdr, uint style) {
+    vec3 mapped = pbrNeutralTonemap(hdr);
+    if (style == 1u) {
+        // Golden Hour: honey-gold highlights, rich warm atmosphere, cozy shadow depth
+        float l = luma(mapped);
+        vec3 warmHigh = mapped * vec3(1.12, 1.01, 0.84);
+        vec3 warmMid  = mapped * vec3(1.04, 0.99, 0.92);
+        mapped = mix(warmMid, warmHigh, smoothstep(0.18, 0.72, l));
+        mapped = mix(vec3(luma(mapped)), mapped, 1.09);
+    } else if (style == 2u) {
+        // SEUS PTGI: realistic filmic contrast, warm creamy highlights, neutral-cool shadows
+        float l = luma(mapped);
+        mapped = clamp(mapped * mapped * (3.0 - 2.0 * mapped) * 0.22 + mapped * 0.78, 0.0, 1.0);
+        vec3 warmHigh = mapped * vec3(1.06, 1.01, 0.92);
+        vec3 neutLow  = mapped * vec3(0.97, 0.99, 1.03);
+        mapped = mix(neutLow, warmHigh, smoothstep(0.20, 0.70, l));
+        mapped = mix(vec3(luma(mapped)), mapped, 1.05);
+    } else if (style == 3u) {
+        // Complementary: vibrant, clean, lively vanilla+ colors with crisp contrast
+        mapped = mix(vec3(luma(mapped)), mapped, 1.18);
+        mapped = clamp(mapped * mapped * (3.0 - 2.0 * mapped) * 0.14 + mapped * 0.86, 0.0, 1.0);
+    } else if (style == 4u) {
+        // BSL Soft: smooth gentle contrast & soft warm daylight without washing out blacks
+        float l = luma(mapped);
+        mapped = pow(max(mapped, vec3(0.0)), vec3(0.94));
+        mapped *= mix(vec3(0.98, 0.99, 1.02), vec3(1.05, 1.01, 0.95), smoothstep(0.25, 0.78, l));
+        mapped = mix(vec3(luma(mapped)), mapped, 1.04);
+    }
+    return linearToSrgb(clamp(mapped, 0.0, 1.0));
+}
+
+const float K[3] = float[3](0.25, 0.5, 0.25);
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u.params.xy);
+    if (px.x >= size.x || px.y >= size.y) {
+        return;
+    }
+
+    vec4 centerSample = texelFetch(inFiltered, px, 0);
+    vec4 centerInd    = texelFetch(inIndFiltered, px, 0);
+    vec4 centerND     = texelFetch(currNormalDepth, px, 0);
+    float centerT     = centerND.w;
+
+    // Early out for sky pixels (graded through the same style pipeline as water reflections)
+    uint style = (u.params.w >> 12u) & 0x0Fu;
+    if (centerT < 0.0) {
+        if (pc.isFinal != 0) {
+            vec3 skySrgb = applyStyleAndTonemap(centerSample.rgb * u.ptTuning.x, style);
+            imageStore(outFinal, px, vec4(skySrgb, 0.24));
+        } else {
+            imageStore(outFiltered, px, centerSample);
+            imageStore(outIndFiltered, px, vec4(0.0));
+        }
+        return;
+    }
+
+    vec3 filteredDir = centerSample.rgb;
+    vec3 filteredInd = centerInd.rgb;
+    float filteredVar = max(centerSample.a, 0.0);
+    vec4 albSample = texelFetch(currAlbedo, px, 0);
+    bool isSpecularSurface = (albSample.a < -0.5);
+
+    // Split Direct / Indirect A-Trous wavelet filter:
+    // - Direct shadows: tight 1-step edge-stopping filter only (keeps leaf/torch shadows razor-sharp!)
+    // - Indirect GI: full 3-step (1, 2, 4) edge-stopping wavelet filter (ultra-smooth multi-bounce GI!)
+    // - Specular (water/glass/ice): zero spatial blur (keeps reflections & waves crisp!)
+    if (pc.stepSize > 0 && !isSpecularSurface) {
+        vec3 centerDir = centerSample.rgb;
+        vec3 centerN = centerND.xyz;
+        float centerLD = luma(centerDir);
+        float centerLI = luma(centerInd.rgb);
+
+        float phiLD = 2.4 * sqrt(max(filteredVar, 1e-4)) + 0.025;
+        float phiLI = 4.2 * sqrt(max(filteredVar, 1e-4)) + 0.045;
+        float phiT = max(centerT, 0.25) * 0.040 * float(pc.stepSize) + 0.008;
+
+        bool filterDirectThisStep = (pc.stepSize <= 2);
+
+        vec3 sumDir = centerDir * (K[1] * K[1]);
+        float sumWD = K[1] * K[1];
+        vec3 sumInd = centerInd.rgb * (K[1] * K[1]);
+        float sumWI = K[1] * K[1];
+        float sumVar = filteredVar * (K[1] * K[1]) * (K[1] * K[1]);
+
+        int step = pc.stepSize;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 sp = px + ivec2(dx * step, dy * step);
+                if (sp.x < 0 || sp.y < 0 || sp.x >= size.x || sp.y >= size.y) continue;
+
+                vec4 sND = texelFetch(currNormalDepth, sp, 0);
+                if (sND.w < 0.0) continue;
+
+                // Never bleed specular (water/glass/ice) full-color radiance or emissive halos onto diffuse neighbors
+                vec4 sAlb = texelFetch(currAlbedo, sp, 0);
+                if (sAlb.a < -0.5) continue;
+                if (abs(sAlb.a - albSample.a) > 0.15) continue;
+
+                float wN = pow(max(0.0, dot(centerN, sND.xyz)), 64.0);
+                float wT = exp(-abs(centerT - sND.w) / phiT);
+                float kw = K[dx + 1] * K[dy + 1] * wN * wT;
+
+                if (filterDirectThisStep) {
+                    vec4 sD = texelFetch(inFiltered, sp, 0);
+                    float wLD = exp(-abs(centerLD - luma(sD.rgb)) / phiLD);
+                    float wD = kw * wLD;
+                    sumDir += sD.rgb * wD;
+                    sumVar += max(sD.a, 0.0) * wD * wD;
+                    sumWD += wD;
+                }
+
+                vec4 sI = texelFetch(inIndFiltered, sp, 0);
+                float wLI = exp(-abs(centerLI - luma(sI.rgb)) / phiLI);
+                float wI = kw * wLI;
+                sumInd += sI.rgb * wI;
+                sumWI += wI;
+            }
+        }
+        if (filterDirectThisStep) {
+            filteredDir = sumDir / max(sumWD, 1e-5);
+            filteredVar = sumVar / max(sumWD * sumWD, 1e-5);
+        }
+        filteredInd = sumInd / max(sumWI, 1e-5);
+    }
+
+    if (pc.isFinal == 0) {
+        imageStore(outFiltered, px, vec4(filteredDir, filteredVar));
+        imageStore(outIndFiltered, px, vec4(filteredInd, filteredVar));
+        return;
+    }
+
+    // Apply GI boost ONCE after reconstruction (zero exponential blowup across 2..6 bounces!)
+    vec3 combinedRad = isSpecularSurface ? filteredDir : (filteredDir + filteredInd * u.ptTuning.z);
+    vec3 finalHdr = combinedRad * albSample.rgb * u.ptTuning.x;
+
+    // Soft aerial perspective into horizon/sky haze (skipped underwater where volumetric ocean fog applies)
+    bool submerged = (u.lightInfo.w > 0.5);
+    if (!submerged) {
+        float fogStart = u.fogParams.w * 0.55;
+        float fogEnd   = u.fogParams.w * 0.96;
+        float fogFactor = smoothstep(fogStart, fogEnd, centerT);
+        vec3 hazeColor = mix(u.skyHorizon.rgb, u.fogParams.rgb, 0.30) * u.ptTuning.x;
+        finalHdr = mix(finalHdr, hazeColor, fogFactor * fogFactor);
+    }
+
+    // Nocturnal Purkinje shift: desaturate cold moonlit terrain into cinematic silver-blue
+    // instead of 2011 neon-green grass, while preserving warm torch/lava/firelight!
+    float nightFactor = 1.0 - smoothstep(-0.10, 0.08, u.lightInfo.y);
+    if (nightFactor > 0.01 && !submerged) {
+        float warmLight = clamp((finalHdr.r - finalHdr.b) * 3.5, 0.0, 1.0);
+        float pStrength = nightFactor * (1.0 - warmLight * 0.92);
+        float l = luma(finalHdr);
+        vec3 moonSilver = vec3(l) * vec3(0.76, 0.88, 1.18);
+        finalHdr = mix(finalHdr, mix(finalHdr, moonSilver, 0.62), pStrength);
+    }
+
+    vec3 finalSrgb = applyStyleAndTonemap(finalHdr, style);
+
+    float emissiveTag = max(albSample.a, 0.0);
+    float outAlpha = emissiveTag > 0.05 ? (0.504 + 0.496 * emissiveTag) : 0.24;
+    imageStore(outFinal, px, vec4(finalSrgb, outAlpha));
+}

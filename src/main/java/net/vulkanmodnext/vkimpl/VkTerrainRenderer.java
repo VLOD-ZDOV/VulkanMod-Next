@@ -1136,8 +1136,14 @@ final class VkTerrainRenderer {
     synchronized void onWorldUnload() {
         hasPreviousFrame = false;
         accumHasHistory = false;
+        foliageCount = 0;
+        cutoutCount = 0;
+        translucentCount = 0;
         if (rayTracing != null) {
             rayTracing.clearWorld();
+        }
+        if (pathTracer != null) {
+            pathTracer.resetHistory();
         }
     }
 
@@ -1713,7 +1719,9 @@ final class VkTerrainRenderer {
                 .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
                 .baseMipLevel(0).levelCount(VK_REMAINING_MIP_LEVELS)
                 .baseArrayLayer(0).layerCount(1);
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        int atlasReadStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | (ctx.isComputeCapable() ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
+        vkCmdPipelineBarrier(commandBuffer, atlasReadStages,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, barrier);
 
         int regions = atlasPendingHeaderCount / 6;
@@ -1744,7 +1752,7 @@ final class VkTerrainRenderer {
                 .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
                 .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, null, null, barrier);
+                atlasReadStages, 0, null, null, barrier);
 
         atlasPendingBytes = 0;
         atlasPendingHeaderCount = 0;
@@ -1999,6 +2007,9 @@ final class VkTerrainRenderer {
             refreshSamplerIfNeeded();
         }
         if (layerOrdinal == LAYER_TRANSLUCENT) {
+            if (ctx.isRayTracingEnabled()) {
+                rememberForTracing(LAYER_TRANSLUCENT, chunks, chunkCount);
+            }
             // Its own pass, its own submission, and it runs after the opaque
             // frame has already been composited — so none of the state machine
             // below applies to it.
@@ -2024,29 +2035,44 @@ final class VkTerrainRenderer {
             firstFrameStage("targets shared with OpenGL");
             // Sized from the previous frame's largest layer as well, so a growth
             // step is not spent on SOLID only to be undone by CUTOUT.
-            ensureDrawBatchCapacity(Math.max(chunkCount, peakDrawsNeeded) * RUNS_PER_CHUNK);
+            boolean ptWanted = pathTracingWanted();
+            int prevPeak = peakDrawsNeeded;
+            if (!ptWanted) {
+                ensureDrawBatchCapacity(Math.max(chunkCount, prevPeak) * RUNS_PER_CHUNK);
+            }
             peakDrawsNeeded = chunkCount;
-            beginFrame(mvp, mirror);
-            // Solid and leaves together, which is not what this did at first:
-            // it passed the solid list alone and called it "the whole of the
-            // terrain", and it is one of three opaque layers. What that looked
-            // like in the world is exactly what it was — a forest casting the
-            // shadows of its trunks and nothing else, long lone sticks lying
-            // across the ground with no canopy over them.
-            //
-            // Leaves and nothing further. The layer after this one is crossed
-            // quads — grass, flowers, torches, rails — and a ray sees the quad
-            // rather than the texture on it, so a tuft of grass would throw the
-            // shadow of the whole square it is drawn on. A leaf block is a cube
-            // and reads correctly as one.
-            //
-            // The leaf list is the previous frame's, because this layer is
-            // drawn first and that one has not arrived yet. A frame of lag in
-            // which chunks cast shadows is not something anybody can see; the
-            // alternative is building the structures a layer later and having
-            // the solid pass trace against structures that do not include it.
+            beginFrame(mvp, mirror, ptWanted);
             int traced = combineForTracing(chunks, chunkCount);
             updateRayTracing(tracedChunks, traced, mirror, viewX, viewY, viewZ);
+            if (ptWanted) {
+                if (pathTracer == null) {
+                    pathTracer = new VkPathTracer(ctx, framesInFlight);
+                }
+                float seconds = frozenSeconds >= 0.0f
+                        ? frozenSeconds
+                        : (float) (((System.nanoTime() - startedNanos) / 1_000_000L) % 3_600_000L) / 1000.0f;
+                framePathTraced = pathTracer.recordCompute(
+                        commandBuffer, activeFrameSlot, width, height, renderPass,
+                        rayTracing, atlasView, atlasSampler,
+                        mvp, viewX, viewY, viewZ,
+                        sunDirection, fogState, rainStrength, seconds,
+                        dynamicLights, dynamicLightCount, pathTracingBounces(),
+                        materialSprites, materialSpriteCount);
+                if (!framePathTraced) {
+                    // Grow draw batches BEFORE opening the render pass so we never update a bound descriptor set.
+                    ensureDrawBatchCapacity(Math.max(chunkCount, prevPeak) * RUNS_PER_CHUNK);
+                    pathTracer.resetHistory();
+                }
+                beginMainRenderPass();
+                if (framePathTraced) {
+                    pathTracer.recordPresent(commandBuffer);
+                }
+            } else {
+                if (framePathTraced && pathTracer != null) {
+                    pathTracer.resetHistory();
+                }
+                framePathTraced = false;
+            }
         } else if ((layerOrdinal == LAYER_CUTOUT_MIPPED || layerOrdinal == LAYER_CUTOUT)
                 && TRACE_FOLIAGE && ctx.isRayTracingEnabled()) {
             rememberForTracing(layerOrdinal, chunks, chunkCount);
@@ -2059,9 +2085,11 @@ final class VkTerrainRenderer {
         if (!frameOpen) {
             return false; // out-of-order layer call (frame not started): let GL draw it
         }
-        long t0 = System.nanoTime();
-        drawChunks(layerOrdinal, chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
-        recordNanos += System.nanoTime() - t0;
+        if (!framePathTraced) {
+            long t0 = System.nanoTime();
+            drawChunks(layerOrdinal, chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
+            recordNanos += System.nanoTime() - t0;
+        }
         if (layerOrdinal == 2) {
             long t1 = System.nanoTime();
             submitFrame();
@@ -2338,9 +2366,22 @@ final class VkTerrainRenderer {
     private int foliageCount;
     private int[] cutoutChunks = new int[0];
     private int cutoutCount;
+    private int[] translucentChunks = new int[0];
+    private int translucentCount;
     /** Where each kind ends in the combined list; see {@link #combineForTracing}. */
     private int tracedSolidCount;
     private int tracedFoliageEnd;
+    private int tracedCutoutEnd;
+    private VkPathTracer pathTracer;
+    private boolean framePathTraced;
+
+    private boolean pathTracingWanted() {
+        return Boolean.getBoolean("vulkanmodnext.pathTracing") && ctx.isPathTracingCapable();
+    }
+
+    private int pathTracingBounces() {
+        return Math.max(1, Math.min(6, intProperty("vulkanmodnext.pathTracingBounces", 2)));
+    }
     /**
      * A way back out, because this doubles what the structures hold.
      *
@@ -2355,9 +2396,17 @@ final class VkTerrainRenderer {
     private int[] tracedChunks = new int[0];
 
     private void rememberForTracing(int layerOrdinal, int[] chunks, int chunkCount) {
+        int needed = chunkCount * 4;
+        if (layerOrdinal == LAYER_TRANSLUCENT) {
+            if (translucentChunks.length < needed) {
+                translucentChunks = new int[Math.max(needed, translucentChunks.length * 2)];
+            }
+            System.arraycopy(chunks, 0, translucentChunks, 0, needed);
+            translucentCount = chunkCount;
+            return;
+        }
         boolean leaves = layerOrdinal == LAYER_CUTOUT_MIPPED;
         int[] into = leaves ? foliageChunks : cutoutChunks;
-        int needed = chunkCount * 4;
         if (into.length < needed) {
             into = new int[Math.max(needed, into.length * 2)];
             if (leaves) {
@@ -2374,25 +2423,12 @@ final class VkTerrainRenderer {
         }
     }
 
-    /**
-     * Joins this frame's solid list to the last frame's leaves and plants.
-     *
-     * A chunk is one entry of four ints — the mirror slot and the origin — and
-     * the slot is per layer, so the lists can simply follow one another: no
-     * chunk appears twice, because a chunk's solid geometry, its leaves and its
-     * grass live in different vertex buffers with slots of their own.
-     *
-     * The order is the whole of how the kinds are told apart afterwards: solid
-     * first, then leaves, then everything else that is cut out. A structure
-     * built from a leaf quad has to be marked as see-through and one built from
-     * stone must not be, and this is where that is decided.
-     *
-     * @return how many chunks the combined array holds
-     */
     private int combineForTracing(int[] chunks, int chunkCount) {
         tracedSolidCount = chunkCount;
         tracedFoliageEnd = chunkCount + foliageCount;
-        int total = tracedFoliageEnd + cutoutCount;
+        tracedCutoutEnd = tracedFoliageEnd + cutoutCount;
+        int addTranslucent = pathTracingWanted() ? translucentCount : 0;
+        int total = tracedCutoutEnd + addTranslucent;
         if (total == chunkCount) {
             tracedChunks = chunks;
             return chunkCount;
@@ -2403,6 +2439,9 @@ final class VkTerrainRenderer {
         System.arraycopy(chunks, 0, tracedChunks, 0, chunkCount * 4);
         System.arraycopy(foliageChunks, 0, tracedChunks, chunkCount * 4, foliageCount * 4);
         System.arraycopy(cutoutChunks, 0, tracedChunks, tracedFoliageEnd * 4, cutoutCount * 4);
+        if (addTranslucent > 0) {
+            System.arraycopy(translucentChunks, 0, tracedChunks, tracedCutoutEnd * 4, addTranslucent * 4);
+        }
         return total;
     }
 
@@ -2439,7 +2478,8 @@ final class VkTerrainRenderer {
         } else {
             rayTracing.setCreatureGeometry(0L, 0L, 0);
         }
-        rayTracing.setKindBounds(tracedSolidCount, tracedFoliageEnd);
+        rayTracing.setPathTracingActive(pathTracingWanted());
+        rayTracing.setKindBounds(tracedSolidCount, tracedFoliageEnd, tracedCutoutEnd);
         rayTracing.update(chunks, chunkCount, mirror, frameCounter,
                 activeFrameSlot, framesInFlight, viewX, viewY, viewZ);
         // Each frame slot has a structure of its own and descriptor sets of its
@@ -2817,7 +2857,7 @@ final class VkTerrainRenderer {
     // Frame assembly
     // ------------------------------------------------------------------
 
-    private void beginFrame(float[] mvp, VkChunkMirror mirror) {
+    private void beginFrame(float[] mvp, VkChunkMirror mirror, boolean deferRenderPass) {
         try (MemoryStack stack = stackPush()) {
             // Queue uploads before this frame. The graphics queue preserves
             // submission order, so the vertex fetches below see device-local
@@ -2863,6 +2903,7 @@ final class VkTerrainRenderer {
             // frames. Hashing 256 ints is far cheaper than writing 1 KiB of
             // staging and running two layout barriers plus a copy for data
             // the image already holds.
+            // Keep lightmap synced (hash-gated, ~0 cost) so Vulkan creatures/sprites stay lit
             lightmapDirty = true;
             lightmapFrames++;
             if (lightmapData != null) {
@@ -2906,6 +2947,20 @@ final class VkTerrainRenderer {
                 recordLightmapUpload(stack);
             }
 
+            refreshShaderSettings();
+            materialsBound = mirror != null && mirror.materialBuffer() != 0;
+            writeFrameUniforms(mvp, fogState);
+
+            if (!deferRenderPass) {
+                beginMainRenderPass();
+            }
+
+            frameOpen = true;
+        }
+    }
+
+    private void beginMainRenderPass() {
+        try (MemoryStack stack = stackPush()) {
             VkClearValue.Buffer clears = VkClearValue.calloc(2, stack);
             clears.get(0).color()
                     .float32(0, 0.0f).float32(1, 0.0f).float32(2, 0.0f).float32(3, 0.0f);
@@ -2924,29 +2979,12 @@ final class VkTerrainRenderer {
                     0, stack.longs(descriptorSet), null);
             vkCmdBindIndexBuffer(commandBuffer, quadIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
 
-            // The matrix and the fog are the same for every chunk and every
-            // layer, so they live in this frame's uniform buffer rather than
-            // being pushed again for each of them.
-            refreshShaderSettings();
-            // Asked here rather than remembered from last frame: the buffer
-            // appears the first time a chunk carries materials, and a shader
-            // told about it a frame late would read the one frame where the
-            // second binding is still the geometry buffer.
-            materialsBound = mirror != null && mirror.materialBuffer() != 0;
-            writeFrameUniforms(mvp, fogState);
-
-            // Standard (y-down) viewport: the GL-sourced matrices produce a
-            // vertically flipped image in Vulkan's convention, which is
-            // exactly GL's texture orientation — the composite pass and the
-            // depth readback then sample it without any flip.
             org.lwjgl.vulkan.VkViewport.Buffer viewport = org.lwjgl.vulkan.VkViewport.calloc(1, stack);
             viewport.get(0).x(0).y(0).width(width).height(height).minDepth(0.0f).maxDepth(1.0f);
             vkCmdSetViewport(commandBuffer, 0, viewport);
             VkRect2D.Buffer scissor = VkRect2D.calloc(1, stack);
             scissor.get(0).extent(VkExtent2D.calloc(stack).width(width).height(height));
             vkCmdSetScissor(commandBuffer, 0, scissor);
-
-            frameOpen = true;
         }
     }
 
@@ -3557,10 +3595,21 @@ final class VkTerrainRenderer {
      * neither may be in flight when that happens.
      */
     private boolean prepareSprites() {
+        int slot = activeFrameSlot;
+        if (creatureVertexCount != null && slot >= 0 && slot < creatureVertexCount.length) {
+            creatureVertexCount[slot] = 0;
+        }
         if (spriteBatchCount == 0 || spritePipeline == 0) {
             return false;
         }
-        int slot = activeFrameSlot;
+        // When PT reads the previous frame's sprite buffer via BDA with 2 frames in flight,
+        // ensure the other slot's opaque/PT submission has finished before overwriting this buffer.
+        if (framePathTraced && framesInFlight == 2 && fences != null) {
+            int other = (slot + 1) & 1;
+            if (fences[other] != 0L) {
+                vkWaitForFences(device(), fences[other], true, 5_000_000_000L);
+            }
+        }
         long bytes = (long) spriteScratchVertices * SPRITE_VERTEX_STRIDE;
         if (!ensureSpriteVertexCapacity(slot, bytes)) {
             clearSprites();
@@ -3756,7 +3805,7 @@ final class VkTerrainRenderer {
             // right to be a build input — asked for only where tracing is
             // actually on, because both are features a device has to have.
             int usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-            boolean traced = ctx.isRayTracingEnabled() && ctx.isRayQuerySupported();
+            boolean traced = ctx.isRayTracingEnabled();
             if (traced) {
                 usage |= org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                         | org.lwjgl.vulkan.KHRAccelerationStructure
@@ -4198,12 +4247,14 @@ final class VkTerrainRenderer {
             }
             clearSprites();
 
-            VkCommandBuffer previous = commandBuffer;
-            commandBuffer = cmd;
-            try {
-                drawChunks(LAYER_TRANSLUCENT, chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
-            } finally {
-                commandBuffer = previous;
+            if (!framePathTraced) {
+                VkCommandBuffer previous = commandBuffer;
+                commandBuffer = cmd;
+                try {
+                    drawChunks(LAYER_TRANSLUCENT, chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
+                } finally {
+                    commandBuffer = previous;
+                }
             }
 
             vkCmdEndRenderPass(cmd);
@@ -4537,7 +4588,7 @@ final class VkTerrainRenderer {
             // carries on undarkened, rather than taking the terrain renderer
             // down with it and dropping the player back to vanilla GL.
             boolean motion = false;
-            if (!motionFailed && motionWanted()) {
+            if (!framePathTraced && !motionFailed && motionWanted()) {
                 int frameFbo = GL11C.glGetInteger(GL30C.GL_FRAMEBUFFER_BINDING);
                 try {
                     motion = motionPass();
@@ -4551,7 +4602,7 @@ final class VkTerrainRenderer {
             // Between the two: it needs what the motion pass produced, and the
             // occlusion is computed from depth alone and has no grain to lose.
             accumApplied = false;
-            if (!accumFailed) {
+            if (!framePathTraced && !accumFailed) {
                 int frameFbo = GL11C.glGetInteger(GL30C.GL_FRAMEBUFFER_BINDING);
                 try {
                     accumApplied = accumPass(motion);
@@ -4566,7 +4617,7 @@ final class VkTerrainRenderer {
             // Not when the whole scene is being darkened later instead: the
             // same corners would be shaded twice, once here from a depth image
             // holding only blocks and once there from one holding everything.
-            if (aoWanted() && !sceneOcclusion && !aoFailed) {
+            if (!framePathTraced && aoWanted() && !sceneOcclusion && !aoFailed) {
                 int frameFbo = GL11C.glGetInteger(GL30C.GL_FRAMEBUFFER_BINDING);
                 try {
                     ao = aoPass(glDepthTexture);
@@ -6092,7 +6143,7 @@ final class VkTerrainRenderer {
     }
 
     private void applySceneOcclusionTimed(int sceneTexture) {
-        boolean wantOcclusion = sceneOcclusion && !aoFailed && aoWanted();
+        boolean wantOcclusion = !framePathTraced && sceneOcclusion && !aoFailed && aoWanted();
         boolean wantRays = godRaysWanted();
         if ((!wantOcclusion && !wantRays) || sceneTexture == 0
                 || width <= 0 || height <= 0) {
@@ -8191,7 +8242,7 @@ final class VkTerrainRenderer {
         // number: a reflection of a sky nobody is looking at is a wrong answer
         // that looks like an effect.
         MemoryUtil.memPutFloat(base + 104, skyGradient);
-        MemoryUtil.memPutFloat(base + 108, 0.0f);
+        MemoryUtil.memPutFloat(base + 108, pathTracingWanted() ? 1.0f : 0.0f);
         for (int i = 0; i < dynamicLightCount * 4; i++) {
             MemoryUtil.memPutFloat(base + 112 + i * 4L, dynamicLights[i]);
         }
@@ -11073,8 +11124,10 @@ final class VkTerrainRenderer {
                 .dstAccessMask(VK_ACCESS_SHADER_READ_BIT)
                 .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
                 .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        int initAtlasStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | (ctx.isComputeCapable() ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
         vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, null, null, barrier);
+                initAtlasStages, 0, null, null, barrier);
 
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer(atlas)");
         VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
@@ -11297,6 +11350,10 @@ final class VkTerrainRenderer {
             return;
         }
         waitIdle();
+        if (pathTracer != null) {
+            pathTracer.destroy();
+            pathTracer = null;
+        }
         if (rayTracing != null) {
             rayTracing.destroy();
             rayTracing = null;
