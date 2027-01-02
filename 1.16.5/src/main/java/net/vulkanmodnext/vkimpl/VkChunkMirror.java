@@ -5,6 +5,7 @@ import org.apache.logging.log4j.Logger;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.KHRAccelerationStructure;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -24,7 +25,7 @@ import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
-import static net.vulkanmodnext.VkStack.push;
+import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
@@ -548,17 +549,17 @@ final class VkChunkMirror {
      * What the geometry buffer needs on top of being a vertex buffer before an
      * acceleration structure can be built from it.
      */
-    // Zero here, and the two constants that belong in it live in Vulkan 1.2
-    // and KHR_acceleration_structure — neither of which exists in the bindings
-    // this version of the game brings. See VkContext.pickApiVersion.
-    private static final int RAY_TRACING_BUFFER_USAGE = 0;
+    private static final int RAY_TRACING_BUFFER_USAGE =
+            org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                    | org.lwjgl.vulkan.KHRAccelerationStructure
+                            .VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
 
     /** Fixed for the life of the device: the flags are creation-time only. */
     private final boolean rayTracing;
 
     VkChunkMirror(VkContext ctx) {
         this.ctx = ctx;
-        this.rayTracing = false; // see RAY_TRACING_BUFFER_USAGE
+        this.rayTracing = ctx.isRayTracingEnabled();
     }
 
     private VkDevice device() {
@@ -813,23 +814,20 @@ final class VkChunkMirror {
         if (slot < 0) {
             return;
         }
-        boolean[] flags = slotGroupable;
-        if (slot >= flags.length) {
-            synchronized (workerLock) {
-                flags = slotGroupable;
-                if (slot >= flags.length) {
-                    int length = flags.length;
-                    while (slot >= length) {
-                        length *= 2;
-                    }
-                    boolean[] grown = new boolean[length];
-                    System.arraycopy(flags, 0, grown, 0, flags.length);
-                    slotGroupable = grown;
-                    flags = grown;
+        synchronized (workerLock) {
+            boolean[] flags = slotGroupable;
+            if (slot >= flags.length) {
+                int length = flags.length;
+                while (slot >= length) {
+                    length *= 2;
                 }
+                boolean[] grown = new boolean[length];
+                System.arraycopy(flags, 0, grown, 0, flags.length);
+                slotGroupable = grown;
+                flags = grown;
             }
+            flags[slot] = !translucent;
         }
-        flags[slot] = !translucent;
     }
 
     private boolean groupingWanted(int slot) {
@@ -1007,35 +1005,30 @@ final class VkChunkMirror {
     private long takeStagedGrouped(int slot, int size, Entry entry) {
         carriedVertices = 0;
         synchronized (workerLock) {
-            Staged record = staged.get(slot);
-            if (record != null && record.size == size) {
-                entry.grouped = record.grouped;
-                if (record.grouped) {
-                    System.arraycopy(record.shelves, 0, entry.shelves, 0, VertexLayout.DRAW_TABLES);
-                }
-                if (record.materialVertices > 0) {
-                    if (carriedMaterial.length < record.materialVertices) {
-                        carriedMaterial = new byte[Integer.highestOneBit(
-                                record.materialVertices) * 2];
-                    }
-                    System.arraycopy(record.material, 0, carriedMaterial, 0,
-                            record.materialVertices);
-                    carriedVertices = record.materialVertices;
-                }
+            Staged record = staged.remove(slot);
+            if (record == null || record.size != size) {
+                return -1L;
             }
+            entry.grouped = record.grouped;
+            if (record.grouped) {
+                System.arraycopy(record.shelves, 0, entry.shelves, 0, VertexLayout.DRAW_TABLES);
+            }
+            if (record.materialVertices > 0) {
+                if (carriedMaterial.length < record.materialVertices) {
+                    carriedMaterial = new byte[Integer.highestOneBit(
+                            record.materialVertices) * 2];
+                }
+                System.arraycopy(record.material, 0, carriedMaterial, 0,
+                        record.materialVertices);
+                carriedVertices = record.materialVertices;
+            }
+            return record.srcOffset;
         }
-        return takeStaged(slot, size);
     }
 
-    /** The staged copy for this slot if it still matches, else -1. */
-    private long takeStaged(int slot, int size) {
-        synchronized (workerLock) {
-            Staged entry = staged.remove(slot);
-            // A size mismatch means the chunk was rebuilt again after staging.
-            // Writing newer bytes into a range measured for the older upload
-            // would overrun it, so that one goes the ordinary way.
-            return entry != null && entry.size == size ? entry.srcOffset : -1L;
-        }
+    /** Creates the staging ring before any builder thread asks for a range. */
+    synchronized void prime() {
+        ensureStagingRing((int) STAGING_RING_MIN);
     }
 
     synchronized void upload(int slot, ByteBuffer data) {
@@ -1112,13 +1105,15 @@ final class VkChunkMirror {
                                 carriedVertices);
                     }
                 }
-            } else if (materials) {
-                // The geometry is already in the ring's builder region, which
-                // this cannot disturb: it only ever rewinds the render thread's
-                // own half.
-                materialSrc = allocateStagingRange(vertexCount);
+                queueCopy(src, entry.offset, size);
+            } else {
+                // Queue the worker-staged geometry copy BEFORE allocating material staging so
+                // any staging ring wrap flushes and completes src before resetting workerHead.
+                queueCopy(src, entry.offset, size);
+                if (materials) {
+                    materialSrc = allocateStagingRange(vertexCount);
+                }
             }
-            queueCopy(src, entry.offset, size);
             if (materials) {
                 writeCarriedOrRuns(slot, vertexCount, stagingMappedAddress + materialSrc);
                 queueMaterialCopy(materialSrc, entry.offset / VertexLayout.stride(), vertexCount);
@@ -1188,23 +1183,41 @@ final class VkChunkMirror {
             return;
         }
         boolean hasCopies = pendingCopyCount != 0 || pendingMaterialCopyCount != 0;
-        try (MemoryStack stack = push()) {
+        boolean rtEnabled = ctx.isRayTracingEnabled();
+        try (MemoryStack stack = stackPush()) {
             if (hasCopies) {
                 // Previous frames submitted earlier on this queue may still be
-                // fetching vertex/material data from offsets reused in place.
-                vkCmdPipelineBarrier(uploadCommandBuffer, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                // fetching vertex/material data from offsets reused in place
+                // (vertex input, BLAS builds, and PT compute BDA reads).
+                int srcStages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+                if (rtEnabled) {
+                    srcStages |= KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                    if (ctx.isComputeCapable()) {
+                        srcStages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                    }
+                }
+                vkCmdPipelineBarrier(uploadCommandBuffer, srcStages,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, null);
             }
             emitPendingCopies();
-            VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.callocStack(1, stack);
+            int dstStages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+            int dstAccess = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+            if (rtEnabled) {
+                dstStages |= KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                dstAccess |= VK_ACCESS_SHADER_READ_BIT;
+                if (ctx.isComputeCapable()) {
+                    dstStages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                }
+            }
+            VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
             barrier.get(0)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
                     .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
-                    .dstAccessMask(VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+                    .dstAccessMask(dstAccess);
             vkCmdPipelineBarrier(uploadCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, barrier, null, null);
+                    dstStages, 0, barrier, null, null);
             check(vkEndCommandBuffer(uploadCommandBuffer), "vkEndCommandBuffer(VBO uploads)");
-            VkSubmitInfo submit = VkSubmitInfo.callocStack(stack)
+            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
                     .pCommandBuffers(stack.pointers(uploadCommandBuffer));
             check(vkQueueSubmit(ctx.getGraphicsQueue(), submit, uploadFence), "vkQueueSubmit(VBO uploads)");
@@ -1314,11 +1327,6 @@ final class VkChunkMirror {
      * is all {@link #allocateStagingRange} ever hands out, and an upload larger
      * than it would run on into the builder region.
      */
-    /** Creates the staging ring before any builder thread asks for a range. */
-    synchronized void prime() {
-        ensureStagingRing((int) STAGING_RING_MIN);
-    }
-
     private void ensureStagingRing(int needed) {
         // Rounded the way allocateStagingRange rounds it, or a request just
         // under half the ring would pass here and overrun there.
@@ -1355,8 +1363,8 @@ final class VkChunkMirror {
             vkDestroyBuffer(device(), stagingBuffer, null);
             vkFreeMemory(device(), stagingMemory, null);
         }
-        try (MemoryStack stack = push()) {
-            VkBufferCreateInfo info = VkBufferCreateInfo.callocStack(stack)
+        try (MemoryStack stack = stackPush()) {
+            VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(capacity)
                     .usage(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
@@ -1364,9 +1372,9 @@ final class VkChunkMirror {
             LongBuffer pBuffer = stack.mallocLong(1);
             check(vkCreateBuffer(device(), info, null, pBuffer), "vkCreateBuffer(staging ring)");
             stagingBuffer = pBuffer.get(0);
-            VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+            VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
             vkGetBufferMemoryRequirements(device(), stagingBuffer, req);
-            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(req.size())
                     .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
@@ -1528,8 +1536,8 @@ final class VkChunkMirror {
             }
         }
         vkResetCommandBuffer(uploadCommandBuffer, 0);
-        try (MemoryStack stack = push()) {
-            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.callocStack(stack)
+        try (MemoryStack stack = stackPush()) {
+            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                     .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             check(vkBeginCommandBuffer(uploadCommandBuffer, begin), "vkBeginCommandBuffer(VBO uploads)");
@@ -1541,8 +1549,8 @@ final class VkChunkMirror {
         if (uploadCommandPool != 0) {
             return;
         }
-        try (MemoryStack stack = push()) {
-            VkCommandPoolCreateInfo poolInfo = VkCommandPoolCreateInfo.callocStack(stack)
+        try (MemoryStack stack = stackPush()) {
+            VkCommandPoolCreateInfo poolInfo = VkCommandPoolCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
                     .flags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
                     .queueFamilyIndex(ctx.getGraphicsQueueFamily());
@@ -1550,7 +1558,7 @@ final class VkChunkMirror {
             check(vkCreateCommandPool(device(), poolInfo, null, pPool), "vkCreateCommandPool(VBO uploads)");
             uploadCommandPool = pPool.get(0);
 
-            VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.callocStack(stack)
+            VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
                     .commandPool(uploadCommandPool)
                     .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
@@ -1566,7 +1574,7 @@ final class VkChunkMirror {
             // fence, and every wait after that returned immediately without
             // the GPU having finished anything, so the upload command buffer
             // was reset and the staging ring reused while still in use.
-            VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.callocStack(stack)
+            VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
             LongBuffer pFence = stack.mallocLong(1);
             check(vkCreateFence(device(), fenceInfo, null, pFence), "vkCreateFence(VBO uploads)");
@@ -1940,8 +1948,8 @@ final class VkChunkMirror {
             }
             capacity = geometryBudget;
         }
-        try (MemoryStack stack = push()) {
-            VkBufferCreateInfo info = VkBufferCreateInfo.callocStack(stack)
+        try (MemoryStack stack = stackPush()) {
+            VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(capacity)
                     // An acceleration structure is built from a device address,
@@ -1972,16 +1980,16 @@ final class VkChunkMirror {
             // that was unwinding. A machine short of video memory would not get
             // a slower world, it would get a broken one.
             long grown = pBuffer.get(0);
-            VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+            VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
             vkGetBufferMemoryRequirements(device(), grown, req);
-            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(req.size())
                     .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
             if (rayTracing) {
-                alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.callocStack(stack)
+                alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.calloc(stack)
                         .sType(org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
-                        .flags(0) // VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, when 1.2 is reachable
+                        .flags(org.lwjgl.vulkan.VK12.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
                         .address());
             }
             LongBuffer pMemory = stack.mallocLong(1);
@@ -2020,7 +2028,7 @@ final class VkChunkMirror {
                 // One copy for the whole used region: the layout is identical
                 // in both buffers, so per-chunk copies would gain nothing.
                 beginUploads();
-                try (MemoryStack stack = push()) {
+                try (MemoryStack stack = stackPush()) {
                     // Clamped to what the old buffer actually held. The high
                     // water mark is supposed never to pass the capacity, and
                     // the validation layer found a frame where it had by fifty
@@ -2057,7 +2065,7 @@ final class VkChunkMirror {
                                         + "been dropped and will return when the game rebuilds them",
                                 oldUsed, oldCapacity, oldUsed - oldCapacity, dropped);
                     }
-                    VkBufferCopy.Buffer copy = VkBufferCopy.callocStack(1, stack);
+                    VkBufferCopy.Buffer copy = VkBufferCopy.calloc(1, stack);
                     copy.get(0).srcOffset(0).dstOffset(0).size(copied);
                     vkCmdCopyBuffer(uploadCommandBuffer, oldBuffer, geometryBuffer, copy);
                 }
@@ -2106,35 +2114,54 @@ final class VkChunkMirror {
         // materials have not yet, the first number is past the end of the
         // second. Copying that much reads off the end of a buffer on the card.
         long keep = oldBuffer == 0 ? 0L : Math.min(nextGeometryOffset / VertexLayout.stride(), materialCapacity);
-        try (MemoryStack stack = push()) {
-            VkBufferCreateInfo info = VkBufferCreateInfo.callocStack(stack)
+        try (MemoryStack stack = stackPush()) {
+            int matUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            boolean matBda = ctx.isRayTracingEnabled();
+            if (matBda) {
+                matUsage |= org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            }
+            VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(required)
-                    .usage(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-                            | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+                    .usage(matUsage)
                     .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
             LongBuffer pBuffer = stack.mallocLong(1);
             check(vkCreateBuffer(device(), info, null, pBuffer), "vkCreateBuffer(chunk materials)");
             long grown = pBuffer.get(0);
             long grownMemory = 0L;
             try {
-                VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+                VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
                 vkGetBufferMemoryRequirements(device(), grown, req);
-                VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+                VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                         .allocationSize(req.size())
                         .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                if (matBda) {
+                    alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.calloc(stack)
+                            .sType(org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+                            .flags(org.lwjgl.vulkan.VK12.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
+                            .address());
+                }
                 LongBuffer pMemory = stack.mallocLong(1);
                 int allocated = vkAllocateMemory(device(), alloc, null, pMemory);
                 if (allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY
                         || allocated == VK_ERROR_OUT_OF_HOST_MEMORY) {
                     vkDestroyBuffer(device(), grown, null);
                     materialFull = true;
+                    // Drop the undersized buffer instead of letting raster/PT read past its end
+                    // once geometryBuffer grows beyond materialCapacity.
+                    if (oldBuffer != 0) {
+                        retiredBuffers.add(new RetiredBuffer(oldBuffer, oldMemory, frameStamp));
+                        materialBuffer = 0;
+                        materialMemory = 0;
+                        materialCapacity = 0;
+                    }
                     if (!materialFullSaid) {
                         materialFullSaid = true;
-                        LOGGER.warn("Unable to allocate {} KiB for chunk material buffer; staying at {} KiB",
-                                required / 1024L, materialCapacity / 1024L);
+                        LOGGER.warn("Unable to allocate {} KiB for chunk material buffer; disabling chunk materials for this session",
+                                required / 1024L);
                     }
                     return;
                 }
@@ -2159,17 +2186,17 @@ final class VkChunkMirror {
         // came with would make a hillside water.
         vkCmdFillBuffer(uploadCommandBuffer, materialBuffer, 0, VK_WHOLE_SIZE, 0);
         if (oldBuffer != 0 && keep > 0) {
-            try (MemoryStack stack = push()) {
+            try (MemoryStack stack = stackPush()) {
                 // Two transfer writes to the same bytes are unordered without
                 // this: the fill could land after the copy and wipe it.
-                VkMemoryBarrier.Buffer fillDone = VkMemoryBarrier.callocStack(1, stack);
+                VkMemoryBarrier.Buffer fillDone = VkMemoryBarrier.calloc(1, stack);
                 fillDone.get(0)
                         .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
                         .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
                         .dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT);
                 vkCmdPipelineBarrier(uploadCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, fillDone, null, null);
-                VkBufferCopy.Buffer copy = VkBufferCopy.callocStack(1, stack);
+                VkBufferCopy.Buffer copy = VkBufferCopy.calloc(1, stack);
                 copy.get(0).srcOffset(0).dstOffset(0).size(keep);
                 vkCmdCopyBuffer(uploadCommandBuffer, oldBuffer, materialBuffer, copy);
             }
@@ -2183,7 +2210,7 @@ final class VkChunkMirror {
     }
 
     private int findMemoryType(MemoryStack stack, int typeBits, int properties) {
-        VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.mallocStack(stack);
+        VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.malloc(stack);
         vkGetPhysicalDeviceMemoryProperties(device().getPhysicalDevice(), memProps);
         for (int i = 0; i < memProps.memoryTypeCount(); i++) {
             if ((typeBits & (1 << i)) != 0

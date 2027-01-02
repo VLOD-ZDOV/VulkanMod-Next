@@ -51,10 +51,13 @@ public final class GuiVulkanSettings extends GuiScreen {
     /** Below this the tooltip panel is dropped and descriptions follow the cursor. */
     private static final int TOOLTIP_MIN_WIDTH = 150;
 
+    private static int lastPage;
+    private static int lastScroll;
+
     private final GuiScreen parent;
     private static final int SEARCH_FIELD = 9001;
     private VOptionPage[] pages;
-    private int currentPage;
+    private int currentPage = lastPage;
 
     private int listLeft;
     private int listWidth;
@@ -63,7 +66,7 @@ public final class GuiVulkanSettings extends GuiScreen {
     private int tooltipLeft;
     private int tooltipWidth;
 
-    private int scroll;
+    private int scroll = lastScroll;
     private int contentHeight;
     private VOption hovered;
     /**
@@ -106,6 +109,10 @@ public final class GuiVulkanSettings extends GuiScreen {
         if (this.pages == null) {
             this.pages = VulkanOptions.buildPages(this.mc);
             vulkanmodnext$dumpLang();
+        }
+        if (this.currentPage < 0 || this.currentPage >= this.pages.length) {
+            this.currentPage = 0;
+            this.scroll = 0;
         }
 
         this.listTop = TOP + 20;
@@ -566,6 +573,10 @@ public final class GuiVulkanSettings extends GuiScreen {
      */
     @Override
     public void onGuiClosed() {
+        lastPage = this.currentPage;
+        if (this.searchPage == null) {
+            lastScroll = this.scroll;
+        }
         // Everything moved on this screen reaches the file here, in one write.
         VulkanConfig.flush();
         this.mc.gameSettings.saveOptions();

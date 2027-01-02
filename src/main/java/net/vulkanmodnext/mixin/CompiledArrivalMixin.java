@@ -27,6 +27,9 @@ public abstract class CompiledArrivalMixin {
             return;
         }
         RenderChunk self = (RenderChunk) (Object) this;
+        if (self.getCompiledChunk() != compiled) {
+            return;
+        }
         if (compiled != CompiledChunk.DUMMY && TerrainHooks.isVulkanReady()) {
             for (BlockRenderLayer layer : BlockRenderLayer.values()) {
                 if (compiled.isLayerEmpty(layer)) {
@@ -34,7 +37,7 @@ public abstract class CompiledArrivalMixin {
                     if (vb instanceof VertexBufferSlot) {
                         int slot = ((VertexBufferSlot) vb).vulkanmodnext$slot();
                         if (slot != ChunkSlots.UNASSIGNED) {
-                            ChunkMirror.onBufferDelete(slot);
+                            ChunkMirror.scheduleEmptySlot(self, layer, slot);
                         }
                     }
                 }

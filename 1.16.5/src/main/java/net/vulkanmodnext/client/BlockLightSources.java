@@ -412,12 +412,17 @@ public final class BlockLightSources {
         }
         blocksRead++;
         int level;
+        int colorId = 0;
         try {
             // The state's own emission, the same number MaterialRuns records
             // for the chunk. Forge's positional getLightValue(world, pos) would
             // want a BlockPos for every lit position in range, and one torch
             // lights a few thousand of them.
-            level = section.getBlockState(localX, localY, localZ).getLightEmission();
+            net.minecraft.block.BlockState state = section.getBlockState(localX, localY, localZ);
+            level = state.getLightEmission();
+            if (level > 0) {
+                colorId = colorOf(state.getBlock());
+            }
         } catch (Throwable ignored) {
             // A section that changed underneath the sweep.
             return true;
@@ -432,8 +437,61 @@ public final class BlockLightSources {
         build[base] = (float) dx;
         build[base + 1] = (float) dy;
         build[base + 2] = (float) dz;
-        build[base + 3] = level;
+        build[base + 3] = (colorId << 5) | (level & 31);
         return true;
+    }
+
+    /** Palette index (0..7) packed into bits 5..7 of light.w for colored RT/PT lighting. */
+    static int colorOf(net.minecraft.block.Block block) {
+        if (block == null) {
+            return 0;
+        }
+        if (block == net.minecraft.block.Blocks.LAVA
+                || block == net.minecraft.block.Blocks.MAGMA_BLOCK) {
+            return 1; // molten lava orange-red
+        }
+        if (block == net.minecraft.block.Blocks.GLOWSTONE
+                || block == net.minecraft.block.Blocks.SHROOMLIGHT
+                || block == net.minecraft.block.Blocks.REDSTONE_LAMP) {
+            return 2; // warm golden glowstone
+        }
+        if (block == net.minecraft.block.Blocks.SEA_LANTERN
+                || block == net.minecraft.block.Blocks.CONDUIT) {
+            return 3; // cool aqua sea lantern
+        }
+        if (block == net.minecraft.block.Blocks.NETHER_PORTAL
+                || block == net.minecraft.block.Blocks.CRYING_OBSIDIAN
+                || block == net.minecraft.block.Blocks.RESPAWN_ANCHOR
+                || block == net.minecraft.block.Blocks.ENDER_CHEST) {
+            return 4; // mystic purple portal
+        }
+        if (block == net.minecraft.block.Blocks.REDSTONE_TORCH
+                || block == net.minecraft.block.Blocks.REDSTONE_WALL_TORCH
+                || block == net.minecraft.block.Blocks.REDSTONE_ORE) {
+            return 5; // crimson redstone
+        }
+        if (block == net.minecraft.block.Blocks.SOUL_TORCH
+                || block == net.minecraft.block.Blocks.SOUL_WALL_TORCH
+                || block == net.minecraft.block.Blocks.SOUL_FIRE
+                || block == net.minecraft.block.Blocks.SOUL_LANTERN
+                || block == net.minecraft.block.Blocks.SOUL_CAMPFIRE) {
+            return 6; // spectral cyan-blue soul light
+        }
+        if (block == net.minecraft.block.Blocks.END_ROD
+                || block == net.minecraft.block.Blocks.BEACON) {
+            return 7; // crisp neutral white
+        }
+        net.minecraft.util.ResourceLocation id = block.getRegistryName();
+        if (id != null) {
+            String path = id.getPath();
+            if (path.contains("soul")) return 6;
+            if (path.contains("portal") || path.contains("amethyst") || path.contains("ender")) return 4;
+            if (path.contains("sea_lantern") || path.contains("prismarine") || path.contains("aqua")) return 3;
+            if (path.contains("redstone")) return 5;
+            if (path.contains("lava") || path.contains("magma")) return 1;
+            if (path.contains("glowstone") || path.contains("shroomlight")) return 2;
+        }
+        return 0;
     }
 
     /** Swaps the finished sweep in and brings it up to where the camera is now. */

@@ -38,6 +38,19 @@ final class Lwjgl3Natives {
         if (done) {
             return;
         }
+        // When running on an LWJGL 3 host (e.g. Cleanroom), core/OpenGL classes and
+        // natives are already loaded by the host classloader; do not extract or
+        // redirect LIBRARY_PATH to a mismatched bundled LWJGL 3 copy.
+        if (Configuration.class.getClassLoader() != Lwjgl3Natives.class.getClassLoader()) {
+            done = true;
+            int actualKb = org.lwjgl.system.MemoryStack.stackGet().getSize() / 1024;
+            LOGGER.info("Using host LWJGL {} (stack budget {} KiB, in effect {} KiB)",
+                    org.lwjgl.Version.getVersion(), stackSizeKb(), actualKb);
+            LOGGER.info("JNI version reported by this JVM: {} (LWJGL {})",
+                    org.lwjgl.system.jni.JNINativeInterface.GetVersion() >>> 16,
+                    org.lwjgl.Version.getVersion());
+            return;
+        }
         String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
         String arch = System.getProperty("os.arch").toLowerCase(Locale.ROOT);
         boolean x64 = arch.equals("amd64") || arch.equals("x86_64");

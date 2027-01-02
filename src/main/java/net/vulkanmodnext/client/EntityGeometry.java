@@ -451,6 +451,18 @@ public final class EntityGeometry {
         current = null;
         overlay = 0;
         mc.gameSettings.entityShadows = false;
+        // RenderLivingBase.doRender and RenderItem unconditionally re-enable depthMask(true)
+        // before drawing held-item layers, which would write invisible first-person item depth
+        // into the scene depth buffer (cutting holes in water and leaving SSAO outlines on terrain).
+        // Discard all OpenGL rasterization while capturing ModelRenderer geometry on the CPU.
+        final int GL_RASTERIZER_DISCARD = 0x8C89;
+        boolean hadDiscard = org.lwjgl.opengl.GL11.glIsEnabled(GL_RASTERIZER_DISCARD);
+        org.lwjgl.opengl.GL11.glPushAttrib(org.lwjgl.opengl.GL11.GL_SCISSOR_BIT);
+        org.lwjgl.opengl.GL11.glEnable(org.lwjgl.opengl.GL11.GL_SCISSOR_TEST);
+        org.lwjgl.opengl.GL11.glScissor(0, 0, 0, 0);
+        if (!hadDiscard) {
+            org.lwjgl.opengl.GL11.glEnable(GL_RASTERIZER_DISCARD);
+        }
         GlStateManager.colorMask(false, false, false, false);
         GlStateManager.depthMask(false);
         try {
@@ -458,6 +470,10 @@ public final class EntityGeometry {
         } catch (Throwable ignored) {
             // Best-effort self-shadow; never fail the entity pass.
         } finally {
+            if (!hadDiscard) {
+                org.lwjgl.opengl.GL11.glDisable(GL_RASTERIZER_DISCARD);
+            }
+            org.lwjgl.opengl.GL11.glPopAttrib();
             GlStateManager.colorMask(true, true, true, true);
             GlStateManager.depthMask(true);
             GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);

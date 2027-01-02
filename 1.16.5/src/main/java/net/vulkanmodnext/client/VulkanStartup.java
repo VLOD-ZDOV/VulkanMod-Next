@@ -1,7 +1,8 @@
 package net.vulkanmodnext.client;
 
+import net.vulkanmodnext.VulkanBridge;
+import net.vulkanmodnext.VulkanLoader;
 import net.vulkanmodnext.VulkanModNext;
-import net.vulkanmodnext.vkimpl.VkContext;
 
 /**
  * Starts the Vulkan side once, and says plainly what happened.
@@ -27,14 +28,14 @@ import net.vulkanmodnext.vkimpl.VkContext;
  */
 public final class VulkanStartup {
 
-    private static VkContext context;
+    private static VulkanBridge context;
     private static boolean attempted;
 
     private VulkanStartup() {
     }
 
     /** The context, or null when Vulkan is not available on this machine. */
-    public static synchronized VkContext context() {
+    public static synchronized VulkanBridge context() {
         return context;
     }
 
@@ -43,9 +44,9 @@ public final class VulkanStartup {
             return;
         }
         attempted = true;
-        VkContext starting;
+        VulkanBridge starting;
         try {
-            starting = new VkContext();
+            starting = VulkanLoader.createBridge();
             starting.init();
         } catch (Throwable failed) {
             VulkanModNext.LOGGER.warn("Vulkan did not start, the game will render as usual: {}",

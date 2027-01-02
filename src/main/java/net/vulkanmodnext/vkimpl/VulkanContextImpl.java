@@ -149,6 +149,7 @@ public final class VulkanContextImpl implements VulkanBridge {
      */
     private boolean shaderInt64Enabled;
     private boolean computeQueueCapable;
+    private boolean ptStorageImagesCapable;
 
     public boolean canDrawIndirectFirstInstance() {
         return drawIndirectFirstInstance;
@@ -159,7 +160,7 @@ public final class VulkanContextImpl implements VulkanBridge {
     }
 
     boolean isPathTracingCapable() {
-        return isRayTracingActive() && shaderInt64Enabled && computeQueueCapable;
+        return isRayTracingActive() && shaderInt64Enabled && computeQueueCapable && ptStorageImagesCapable;
     }
 
     @Override
@@ -607,7 +608,7 @@ public final class VulkanContextImpl implements VulkanBridge {
         if (memoryBudgetSupported) {
             names.add(MEMORY_BUDGET_EXTENSION);
         }
-        if (rayTracingEnabled) {
+        if (rayTracingCapable) {
             java.util.Collections.addAll(names, ACCELERATION_EXTENSIONS);
             if (rayQuerySupported) {
                 names.add(RAY_QUERY_EXTENSION);
@@ -629,13 +630,18 @@ public final class VulkanContextImpl implements VulkanBridge {
     private static final String RAY_QUERY_EXTENSION =
             org.lwjgl.vulkan.KHRRayQuery.VK_KHR_RAY_QUERY_EXTENSION_NAME;
 
-    private boolean rayTracingEnabled;
+    private boolean rayTracingCapable;
     private boolean rayQuerySupported;
     private String rayTracingStatus = "not asked for";
 
-    /** True once the device was created with acceleration structures turned on. */
+    /** True once the device was created with acceleration structure support (allows live RT toggle). */
+    public boolean isRayTracingCapable() {
+        return rayTracingCapable;
+    }
+
+    /** True when the device supports acceleration structures AND ray tracing is currently toggled on. */
     public boolean isRayTracingEnabled() {
-        return rayTracingEnabled;
+        return rayTracingCapable && Boolean.getBoolean("vulkanmodnext.rayTracing");
     }
 
     /** Whether a fragment shader on this device may trace a ray. */
@@ -645,7 +651,7 @@ public final class VulkanContextImpl implements VulkanBridge {
 
     @Override
     public boolean isRayTracingActive() {
-        return rayTracingEnabled && rayQuerySupported && !rayTracingBroken;
+        return isRayTracingEnabled() && rayQuerySupported && !rayTracingBroken;
     }
 
     @Override
@@ -681,10 +687,8 @@ public final class VulkanContextImpl implements VulkanBridge {
      */
     @Override
     public String rayTracingStatus() {
-        if (!rayTracingEnabled && Boolean.getBoolean("vulkanmodnext.rayTracing")) {
-            return "off for this session — it was switched on after the Vulkan device "
-                    + "was created, and acceleration structures have to be asked for at "
-                    + "creation. Restart the game.";
+        if (rayTracingCapable && !Boolean.getBoolean("vulkanmodnext.rayTracing")) {
+            return "ready (off in settings — toggles live without restart)";
         }
         return rayTracingStatus;
     }
@@ -693,15 +697,13 @@ public final class VulkanContextImpl implements VulkanBridge {
      * Decides whether this device can carry acceleration structures, and says
      * why not when it cannot.
      *
-     * Asked before the device is created, because every part of it — the
-     * extensions, the features, and the device addresses the chunk geometry
-     * buffer needs — has to be requested at creation and cannot be added
-     * afterwards. A card that fails any part here simply renders as it always
-     * did; nothing else in the mod depends on the answer.
+     * Always probed and enabled on capable Vulkan 1.2+ GPUs at device creation
+     * so the player can toggle Ray Tracing and Path Tracing live in settings
+     * without restarting the game.
      */
     private void resolveRayTracingSupport(MemoryStack stack) {
-        if (!Boolean.getBoolean("vulkanmodnext.rayTracing")) {
-            rayTracingStatus = "off in the settings";
+        if ("false".equalsIgnoreCase(System.getProperty("vulkanmodnext.allowRayTracingDevice"))) {
+            rayTracingStatus = "disabled by system property";
             return;
         }
         VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.malloc(stack);
@@ -751,7 +753,7 @@ public final class VulkanContextImpl implements VulkanBridge {
         }
         rayQuerySupported = rqFeatures.rayQuery()
                 && hasDeviceExtension(stack, RAY_QUERY_EXTENSION);
-        rayTracingEnabled = true;
+        rayTracingCapable = true;
         rayTracingStatus = rayQuerySupported
                 ? "acceleration structures and ray query"
                 : "acceleration structures only, no ray query on this driver";
@@ -824,6 +826,13 @@ public final class VulkanContextImpl implements VulkanBridge {
             this.multiDrawIndirect = available.multiDrawIndirect();
             this.shaderInt64Enabled = available.shaderInt64();
             this.computeQueueCapable = queueSupportsCompute(physicalDevice, graphicsQueueFamily, stack);
+            VkPhysicalDeviceProperties devProps = VkPhysicalDeviceProperties.malloc(stack);
+            vkGetPhysicalDeviceProperties(physicalDevice, devProps);
+            this.ptStorageImagesCapable = devProps.limits().maxPerStageDescriptorStorageImages() >= 6;
+            if (!ptStorageImagesCapable) {
+                LOGGER.warn("Driver supports only {} per-stage storage images (need >= 6); compute path tracing disabled",
+                        devProps.limits().maxPerStageDescriptorStorageImages());
+            }
             // -Dvulkanmodnext.noIndirectFirstInstance=true takes the fallback on
             // a card that does not need it — the only way that path ever runs
             // on the machines this is developed on.
@@ -863,8 +872,8 @@ public final class VulkanContextImpl implements VulkanBridge {
             this.memoryBudgetSupported = pickApiVersion() >= org.lwjgl.vulkan.VK11.VK_API_VERSION_1_1
                     && hasDeviceExtension(stack, MEMORY_BUDGET_EXTENSION);
             resolveRayTracingSupport(stack);
-            LOGGER.info("Ray tracing: {}", rayTracingStatus);
-            if (rayTracingEnabled) {
+            LOGGER.info("Ray tracing: {}", rayTracingStatus());
+            if (rayTracingCapable) {
                 // Chained rather than merged into pEnabledFeatures: the two
                 // cannot both be used, and the core features above are what
                 // every session depends on.
@@ -1128,9 +1137,9 @@ public final class VulkanContextImpl implements VulkanBridge {
         // that printed "NO" against a driver which was never given the chance
         // would be blaming it for our own setting. The renderer already keeps
         // the reason in words; this prints those words.
-        sb.append("    ").append(rayTracingEnabled ? "got  " : "none ")
+        sb.append("    ").append(rayTracingCapable ? "got  " : "none ")
                 .append("acceleration structures and ray query");
-        if (!rayTracingEnabled) {
+        if (!rayTracingCapable) {
             sb.append(" — ").append(rayTracingStatus == null ? "not resolved" : rayTracingStatus);
         }
         sb.append('\n');
@@ -1234,7 +1243,12 @@ public final class VulkanContextImpl implements VulkanBridge {
         if (glTableReady) {
             return;
         }
-        GLCapabilities caps = GL.createCapabilities();
+        GLCapabilities caps;
+        try {
+            caps = GL.getCapabilities();
+        } catch (IllegalStateException noCaps) {
+            caps = GL.createCapabilities();
+        }
         if (!Interop.supportedByGL(caps)) {
             throw new IllegalStateException("OpenGL driver lacks " + Interop.glExtensionNames());
         }

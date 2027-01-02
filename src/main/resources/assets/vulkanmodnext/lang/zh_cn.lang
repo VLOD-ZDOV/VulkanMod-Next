@@ -470,3 +470,6 @@ vulkanmodnext.applies.pt_svgf_denoiser=在路径追踪模式下立即生效。
 vulkanmodnext.option.pt_clouds=PT 云层
 vulkanmodnext.tooltip.pt_clouds=路径追踪天空中的程序化 2D Simplex 阳光云层（在“我有 NASA 电脑”模式下升级为 6 层八度）。
 vulkanmodnext.applies.pt_clouds=在路径追踪模式下立即生效。
+vulkanmodnext.option.pt_render_scale=PT 渲染缩放
+vulkanmodnext.tooltip.pt_render_scale=路径追踪的内部渲染分辨率缩放（50%% 至 100%%）并搭配 CAS 锐化放大。设为 70–75%% 可在 1440p/4K 下接近翻倍帧率且保持清晰画质。
+vulkanmodnext.applies.pt_render_scale=在路径追踪模式下立即生效。

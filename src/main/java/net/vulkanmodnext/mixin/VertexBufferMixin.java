@@ -91,6 +91,11 @@ public abstract class VertexBufferMixin implements VertexBufferSlot {
     @Inject(method = "bufferData", at = @At("HEAD"), cancellable = true)
     private void vulkanmodnext$mirrorUpload(ByteBuffer data, CallbackInfo ci) {
         if (TerrainHooks.isVulkanReady()) {
+            // Only mirror and drop chunk geometry (BLOCK format); leave sky, stars, and modded
+            // non-BLOCK VBOs on OpenGL so they are never swallowed by dropVanillaBuffers.
+            if (this.vertexFormat != DefaultVertexFormats.BLOCK || data == null) {
+                return;
+            }
             // The mirror takes its copy first, whatever happens next.
             ChunkMirror.onBufferData(vulkanmodnext$slotOrAssign(), data);
             if (!TerrainHooks.dropVanillaBuffers()) {

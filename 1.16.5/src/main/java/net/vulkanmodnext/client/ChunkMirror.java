@@ -1,6 +1,6 @@
 package net.vulkanmodnext.client;
 
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 
 import java.nio.ByteBuffer;
 
@@ -26,7 +26,7 @@ public final class ChunkMirror {
      * @return false when the fast path was unavailable, which is not a failure
      */
     public static boolean onWorkerBuild(int slot, ByteBuffer data) {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         return context != null && context.stageChunkBuffer(slot, data);
     }
 
@@ -46,7 +46,7 @@ public final class ChunkMirror {
      * copying again. Without it every chunk is staged and none is published.
      */
     public static void onBufferData(int slot, ByteBuffer data) {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context != null) {
             context.mirrorChunkBuffer(slot, data);
         }
@@ -57,7 +57,7 @@ public final class ChunkMirror {
      * thread, ahead of the geometry. See {@link MaterialRuns}.
      */
     public static void onMaterials(int slot, int[] runs, int runCount) {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context != null) {
             context.stageChunkMaterials(slot, runs, runCount);
         }
@@ -65,7 +65,7 @@ public final class ChunkMirror {
 
     /** What a chunk layer is made of, before its geometry follows. */
     public static void onLayer(int slot, boolean translucent) {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context != null) {
             context.noteChunkLayer(slot, translucent);
         }
@@ -73,7 +73,7 @@ public final class ChunkMirror {
 
     /** The buffer is gone; whatever was staged for it must not be published. */
     public static void onBufferDelete(int slot) {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context != null) {
             context.releaseChunkBuffer(slot);
         }

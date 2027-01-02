@@ -185,7 +185,7 @@ public final class Settings {
                 + "floor it lies on as brightly as the top. This works the face out from the "
                 + "shape of the surface on screen and dims what is turned away. Costs nothing "
                 + "while dynamic lights are off.");
-        add("dynamicLightDistance", Category.GENERAL, false, 1, 200, 160, false,
+        add("dynamicLightDistance", Category.GENERAL, false, 1, 200, 160, true,
                 "How far away a light source may be and still be drawn, in blocks. This is not "
                 + "how far the light reaches — that comes from the source's own level, and a "
                 + "torch lights about fifteen blocks around itself whatever this is set to. It "
@@ -201,6 +201,9 @@ public final class Settings {
                 + "rebuilding chunks is what the frame is already waiting on when you move. It "
                 + "lights terrain only: entities and anything else OpenGL still draws are "
                 + "unaffected.");
+        add("heldFlashlight", Category.GENERAL, true, 0, 1, 0, true,
+                "Focus a light source held in your hand into a forward circular beam like a "
+                + "flashlight, instead of lighting evenly in every direction around you.");
         add("exposure", Category.GENERAL, false, 0, 100, 50, true,
                 "How much light is let in before the film curve closes the range back down. The "
                 + "middle is no change. Only means anything with the frame above turned on.");
@@ -369,7 +372,7 @@ public final class Settings {
                 "How far towards orange the rim of the sun goes. 0 leaves it white. The centre "
                 + "stays bright either way — a sun that is one flat colour looks painted on, and "
                 + "the game's own is not flat either.");
-        add("temporalAccumulation", Category.GENERAL, false, 0, 100, 60, false,
+        add("temporalAccumulation", Category.GENERAL, false, 0, 100, 60, true,
                 "How much of what a pixel looked like last frame it keeps. A traced shadow is "
                 + "worked out from one ray per pixel, which is grain; the rays are aimed "
                 + "differently each frame and averaged here, which is a soft edge. Costs one "
@@ -384,19 +387,19 @@ public final class Settings {
         add("timeOfDay", Category.GENERAL, false, 0, 23, 12, true,
                 "Which hour to show when the control above is set to Fixed. The day is kept, so "
                 + "the moon keeps the phase it was going to have.");
-        add("tracedBlockLight", Category.GENERAL, false, 0, 100, 0, false,
+        add("tracedBlockLight", Category.GENERAL, false, 0, 100, 0, true,
                 "How much of the game's own block light to replace with light traced from the "
                 + "blocks that emit it. Vanilla's is a flood fill: right around corners and "
                 + "completely flat, with no idea where the light came from. Traced light has a "
                 + "direction and a shadow. Only sources near you are known and only the nearest "
                 + "thirty-two fit, so turned up fully a cave lit from further off goes dark.");
-        add("tracedLights", Category.GENERAL, false, 0, 8, 2, false,
+        add("tracedLights", Category.GENERAL, false, 0, 8, 2, true,
                 "How many moving lights a surface may ask whether something is in the way. A "
                 + "carried torch or a burning creature is added as a straight line from the "
                 + "source, which is why it lights the far side of a wall; tracing the line is "
                 + "what stops it. One ray per light per surface, so this is the cost. Needs "
                 + "Terrain Acceleration Structures.");
-        add("updateCheck", Category.GENERAL, true, 0, 1, 1, false,
+        add("updateCheck", Category.GENERAL, true, 0, 1, 1, true,
                 "Ask once when the game starts whether a newer build of this mod exists, and "
                 + "say so at the top of this screen. Both the page it is published on and the "
                 + "repository it is built from are asked, because a build can be on one and not "
@@ -439,14 +442,14 @@ public final class Settings {
                 + "is no test for whether this particular block is under a roof, so a lit cave "
                 + "mouth will damp a little too. A mood rather than a simulation, like the height "
                 + "fog.");
-        add("zoom", Category.GENERAL, true, 0, 1, 1, false,
+        add("zoom", Category.GENERAL, true, 0, 1, 1, true,
                 "Hold-to-zoom on the key bound in Controls.");
-        add("zoomFactor", Category.GENERAL, false, 2, 10, 4, false,
+        add("zoomFactor", Category.GENERAL, false, 2, 10, 4, true,
                 "How far the zoom key narrows the field of view. 4 means a quarter of it.");
         add("animatedTextures", Category.OPTIMIZATION, true, 0, 1, 1, true,
                 "Update animated block textures. Off skips the per-tick frame uploads for every "
                 + "animated sprite.");
-        add("backgroundFpsLimit", Category.OPTIMIZATION, false, 0, 60, 10, false,
+        add("backgroundFpsLimit", Category.OPTIMIZATION, false, 0, 60, 10, true,
                 "Framerate cap while the game window is not active. 0 disables the cap.");
         add("buildNearOffThread", Category.OPTIMIZATION, true, 0, 1, 0, true,
                 "Queue a chunk that changed close to you for a builder thread instead of "
@@ -477,10 +480,10 @@ public final class Settings {
                 + "the translucent layer started going through Vulkan everywhere: what it costs "
                 + "is that a fallback to vanilla rendering has to rebuild the entire world first, "
                 + "which is a pause, not a hole.");
-        add("entityDistance", Category.OPTIMIZATION, false, 0, 256, 0, false,
+        add("entityDistance", Category.OPTIMIZATION, false, 0, 256, 0, true,
                 "Stop drawing entities past this many blocks. 0 keeps vanilla's per-entity "
                 + "limit.");
-        add("explosionParticles", Category.OPTIMIZATION, false, 0, 20000, 0, false,
+        add("explosionParticles", Category.OPTIMIZATION, false, 0, 20000, 0, true,
                 "How many particles one tick's explosions may spawn before they are thinned. "
                 + "The client is sent the list of blocks an explosion destroyed and asks for two "
                 + "particles at each one, so a large charge of TNT is tens of thousands of them "
@@ -520,7 +523,7 @@ public final class Settings {
                 + "loop, for the length of one call. Costs a branch and a counter read per block "
                 + "rendered, on the build threads. The diagnostics report says what that "
                 + "measured.");
-        add("nearPlaneHundredths", Category.OPTIMIZATION, false, 0, 50, 10, false,
+        add("nearPlaneHundredths", Category.OPTIMIZATION, false, 0, 50, 10, true,
                 "Near clipping plane in hundredths of a block. 0 keeps vanilla's 0.05, which at "
                 + "long render distances leaves the depth buffer unable to separate a snow layer "
                 + "from the block under it. Larger values fix that and clip geometry very close "
@@ -569,7 +572,7 @@ public final class Settings {
                 + "nor is any sprite that no chunk has ever used, which is what keeps an item in "
                 + "a menu moving. Experimental: a texture that is both a block and an item can "
                 + "stand still in your hand while no such block is in sight.");
-        add("tileEntityDistance", Category.OPTIMIZATION, false, 0, 128, 0, false,
+        add("tileEntityDistance", Category.OPTIMIZATION, false, 0, 128, 0, true,
                 "Stop drawing chests, signs and other block entities past this many blocks. 0 "
                 + "keeps vanilla's.");
         add("visibilitySeedCache", Category.OPTIMIZATION, true, 0, 1, 1, false,
@@ -611,9 +614,9 @@ public final class Settings {
         add("atlasPixelsSeen", Category.ADVANCED, false, 0, 65536, 0, true,
                 "Remembered, not set: how many pixels across the block atlas was last time. "
                 + "Packed chunk vertices turn themselves off for a pack whose atlas is larger "
-                + "than 8192, and this is how they know before the pack has loaded. Zero means no "
+                + "than 1024, and this is how they know before the pack has loaded. Zero means no "
                 + "atlas has been seen yet.");
-        add("blockLightRadius", Category.ADVANCED, false, 4, 50, 24, false,
+        add("blockLightRadius", Category.ADVANCED, false, 4, 50, 24, true,
                 "How far around you light-emitting blocks are looked for, in blocks. The search "
                 + "runs a few times a second rather than every frame, is spread over several "
                 + "frames, and skips whole sixteen-block sections that hold no block light at all "
@@ -655,19 +658,36 @@ public final class Settings {
         add("motionOverWorld", Category.ADVANCED, true, 0, 1, 0, true,
                 "Show the motion over a dim ghost of the world instead of over black. Black "
                 + "answers whether anything is moving; the ghost answers which part of it is.");
-        add("rayTracing", Category.ADVANCED, true, 0, 1, 0, false,
+        add("rayTracing", Category.ADVANCED, true, 0, 1, 0, true,
                 "Build acceleration structures over the terrain, which is what a ray needs "
-                + "something to hit. Four effects wait on this and do nothing without it: the "
-                + "sun's shadow, the shadow a moving light casts, traced block light, and the "
-                + "light that comes through a canopy. Needs Vulkan 1.2 and the "
-                + "acceleration-structure extension; the diagnostics report says what happened, "
-                + "and the structures cost video memory and build time whether or not anything is "
-                + "tracing against them. Takes effect on the next start.");
-        add("rayTracingRadius", Category.ADVANCED, false, 32, 256, 96, false,
+                + "something to hit. Needs Vulkan 1.2 and KHR_acceleration_structure (via "
+                + "isolated LWJGL 3.3.6). Takes effect on the next start.");
+        add("rayTracingRadius", Category.ADVANCED, false, 32, 256, 96, true,
                 "How far from you the terrain carries the structures a ray can hit, in blocks. "
                 + "Decides both what can cast a shadow and what the whole feature costs in video "
                 + "memory and build time; past it shadows fade out rather than stopping at a "
                 + "circle. Takes effect immediately.");
+        add("pathTracing", Category.ADVANCED, true, 0, 1, 0, true,
+                "Full compute path tracing (ReSTIR DI + Split SVGF denoiser + physical water/ice/glass). "
+                + "Requires Ray Tracing enabled.");
+        add("pathTracingBounces", Category.ADVANCED, false, 1, 6, 2, true,
+                "Maximum indirect diffuse light bounces per path in Path Tracing (1-6).");
+        add("ptStyle", Category.ADVANCED, false, 0, 4, 0, true,
+                "Path Tracing colour/lighting preset: 0 Natural, 1 Golden Hour, 2 SEUS PTGI, "
+                + "3 Complementary, 4 BSL Soft.");
+        add("ptRenderScale", Category.ADVANCED, false, 50, 100, 100, true,
+                "Internal Path Tracing resolution scale (50-100%) with CAS sharpening on present.");
+        add("ptExposure", Category.ADVANCED, false, 50, 200, 100, true,
+                "Path Tracing exposure multiplier (%).");
+        add("ptGiStrength", Category.ADVANCED, false, 0, 200, 100, true,
+                "Path Tracing indirect global illumination strength (%).");
+        add("ptDenoiser", Category.ADVANCED, true, 0, 1, 1, true,
+                "Enable temporal + SVGF A-Trous denoiser for Path Tracing.");
+        add("ptClouds", Category.ADVANCED, true, 0, 1, 1, true,
+                "Render volumetric-style procedural clouds in Path Tracing.");
+        add("ptNasaMode", Category.ADVANCED, true, 0, 1, 0, true,
+                "Uncap Path Tracing quality (full-rate indirect GI, 2 SPP, maximum denoiser stability). "
+                + "Heavy GPU cost.");
         add("settingsRevision", Category.ADVANCED, false, 0, 1000, 0, false,
                 "Which changed defaults have already been applied to this file. Not a setting.");
         add("showAccumulation", Category.ADVANCED, true, 0, 1, 0, true,

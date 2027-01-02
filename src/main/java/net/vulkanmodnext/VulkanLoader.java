@@ -180,11 +180,17 @@ public final class VulkanLoader {
             }
             reserveStackSpace();
             try {
-                URLClassLoader loader = new IsolatingLoader(collectUrls(), VulkanLoader.class.getClassLoader());
+                ClassLoader parent = VulkanLoader.class.getClassLoader();
+                URL ownRoot = ownClassesRoot();
+                boolean shareHostLwjgl = hostProvidesLwjgl3Gl(parent, ownRoot);
+                URLClassLoader loader = new IsolatingLoader(collectUrls(ownRoot), parent, shareHostLwjgl);
                 Class<?> impl = Class.forName(IMPL_CLASS, true, loader);
                 if (impl.getClassLoader() != loader) {
                     throw new IllegalStateException(IMPL_CLASS + " leaked into " + impl.getClassLoader()
                             + " instead of the isolated loader — LWJGL 3 would clash with LWJGL 2");
+                }
+                if (shareHostLwjgl) {
+                    LOGGER.info("Sharing host LWJGL 3 core/OpenGL classes (Cleanroom mode) to avoid JNI capability table clashes");
                 }
                 bridge = (VulkanBridge) impl.getConstructor().newInstance();
             } catch (ReflectiveOperationException e) {
@@ -208,10 +214,9 @@ public final class VulkanLoader {
         }
     }
 
-    private static URL[] collectUrls() {
+    private static URL[] collectUrls(URL own) {
         List<URL> urls = new ArrayList<>();
         // Our own classes (in production the LWJGL 3 classes are shaded in here too)
-        URL own = ownClassesRoot();
         urls.add(own);
         // In the dev environment LWJGL 3 sits on the classpath as separate jars
         // and has to be picked up from there. In production it is already
@@ -282,18 +287,82 @@ public final class VulkanLoader {
         }
     }
 
+    /**
+     * True when the host platform (e.g. Cleanroom) already runs on LWJGL 3
+     * with OpenGL + EXTMemoryObject. Sharing host org.lwjgl.system/opengl
+     * prevents two different LWJGL 3 versions from overwriting each other's
+     * JNIEnv GLCapabilities dispatch table on the client thread.
+     */
+    private static boolean hostProvidesLwjgl3Gl(ClassLoader parent, URL ownRoot) {
+        if (parent == null) {
+            return false;
+        }
+        // Require LWJGL 3 OpenGL + core classes OUTSIDE our own shaded jar:
+        // on plain Forge (LWJGL 2), our mod jar is on LaunchClassLoader's classpath,
+        // so parent.getResource() alone would match our own shaded LWJGL 3 copy.
+        if (!hasExternalResource(parent, ownRoot, "org/lwjgl/opengl/GL.class")
+                || !hasExternalResource(parent, ownRoot, "org/lwjgl/opengl/EXTMemoryObject.class")
+                || !hasExternalResource(parent, ownRoot, "org/lwjgl/system/MemoryStack.class")) {
+            return false;
+        }
+        // Confirm the host's org.lwjgl.PointerBuffer is LWJGL 3 (extends CustomBuffer),
+        // not LWJGL 2's PointerBuffer (which extends Object -> VerifyError).
+        try {
+            Class<?> pb = Class.forName("org.lwjgl.PointerBuffer", false, parent);
+            Class<?> cb = Class.forName("org.lwjgl.system.CustomBuffer", false, parent);
+            return cb.isAssignableFrom(pb);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean hasExternalResource(ClassLoader parent, URL ownRoot, String resource) {
+        String ownPrefix = ownRoot == null ? "" : ownRoot.toExternalForm();
+        try {
+            java.util.Enumeration<URL> urls = parent.getResources(resource);
+            while (urls.hasMoreElements()) {
+                String loc = urls.nextElement().toExternalForm();
+                if (loc.startsWith("jar:")) {
+                    int bang = loc.indexOf("!/");
+                    if (bang > 4) {
+                        loc = loc.substring(4, bang);
+                    }
+                }
+                if (ownPrefix.isEmpty() || !loc.equals(ownPrefix)) {
+                    return true;
+                }
+            }
+        } catch (java.io.IOException ignored) {
+        }
+        return false;
+    }
+
     private static final class IsolatingLoader extends URLClassLoader {
 
         static {
             ClassLoader.registerAsParallelCapable();
         }
 
-        IsolatingLoader(URL[] urls, ClassLoader parent) {
+        private final boolean shareHostLwjgl;
+
+        IsolatingLoader(URL[] urls, ClassLoader parent, boolean shareHostLwjgl) {
             super(urls, parent);
+            this.shareHostLwjgl = shareHostLwjgl;
         }
 
-        private static boolean childFirst(String name) {
-            return name.startsWith("org.lwjgl.") || name.startsWith("net.vulkanmodnext.vkimpl.");
+        private boolean childFirst(String name) {
+            if (name.startsWith("net.vulkanmodnext.vkimpl.")) {
+                return true;
+            }
+            if (!name.startsWith("org.lwjgl.")) {
+                return false;
+            }
+            if (shareHostLwjgl) {
+                // Delegate org.lwjgl.system.* and org.lwjgl.opengl.* to host LWJGL 3;
+                // only load org.lwjgl.vulkan.* from our bundled jar.
+                return name.startsWith("org.lwjgl.vulkan.");
+            }
+            return true;
         }
 
         @Override

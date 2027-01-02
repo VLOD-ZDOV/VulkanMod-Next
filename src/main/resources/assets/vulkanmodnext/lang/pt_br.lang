@@ -466,3 +466,6 @@ vulkanmodnext.applies.pt_svgf_denoiser=Aplica imediatamente no modo Path Tracing
 vulkanmodnext.option.pt_clouds=Nuvens PT
 vulkanmodnext.tooltip.pt_clouds=Nuvens procedurais 2D Simplex iluminadas pelo sol no céu do Path Tracing (6 oitavas no modo PC da NASA).
 vulkanmodnext.applies.pt_clouds=Aplica imediatamente no modo Path Tracing.
+vulkanmodnext.option.pt_render_scale=Escala de Renderização PT
+vulkanmodnext.tooltip.pt_render_scale=Escala interna de resolução para Path Tracing (50%% a 100%%) com upscale nítido CAS. Usar 70–75%% quase dobra o FPS em 1440p/4K mantendo a nitidez.
+vulkanmodnext.applies.pt_render_scale=Aplica imediatamente no modo Path Tracing.

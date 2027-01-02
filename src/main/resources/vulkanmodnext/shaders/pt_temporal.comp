@@ -66,7 +66,9 @@ void main() {
     }
 
     vec3 currRad = sanitize(texelFetch(currRadiance, px, 0).rgb);
-    vec3 currInd = sanitize(texelFetch(currIndirect, px, 0).rgb);
+    vec4 currIndRaw = texelFetch(currIndirect, px, 0);
+    bool hasCurrInd = (currIndRaw.a >= 0.0);
+    vec3 currInd = hasCurrInd ? sanitize(currIndRaw.rgb) : vec3(0.0);
     vec4 albSample = texelFetch(currAlbedo, px, 0);
     bool isSpecular = (albSample.a < -0.5);
     vec4 ndSample = texelFetch(currNormalDepth, px, 0);
@@ -95,6 +97,28 @@ void main() {
     vec4 prevClip = u.prevMvp * vec4(prevPos, 1.0);
     vec2 prevNdc = prevClip.xy / max(prevClip.w, 1e-5);
     vec2 prevUv = prevNdc * 0.5 + 0.5;
+
+    // On checkerboard-skipped pixels with no prior history, reconstruct indirect GI from 4 direct neighbors
+    if (!hasCurrInd) {
+        vec3 nSum = vec3(0.0);
+        float nW = 0.0;
+        ivec2 nOff[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; k++) {
+            ivec2 np = clamp(px + nOff[k], ivec2(0), size - 1);
+            vec4 nInd = texelFetch(currIndirect, np, 0);
+            vec4 nND = texelFetch(currNormalDepth, np, 0);
+            bool nSpec = (texelFetch(currAlbedo, np, 0).a < -0.5);
+            if (nInd.a >= 0.0 && nND.w > 0.0 && nSpec == isSpecular
+                    && dot(currN, nND.xyz) > 0.85
+                    && abs(nND.w - currT) / max(currT, 0.25) < 0.08) {
+                nSum += sanitize(nInd.rgb);
+                nW += 1.0;
+            }
+        }
+        if (nW > 0.0) {
+            currInd = nSum / nW;
+        }
+    }
 
     float currL = luma(currRad + currInd * u.ptTuning.z);
     vec2 currMom = vec2(currL, currL * currL);
@@ -175,12 +199,18 @@ void main() {
             directHistLen = min(prevLenD + 1.0, maxHistD);
             float alphaD = max(minAlphaD, 1.0 / directHistLen);
 
-            indHistLen = min(prevLenI + 1.0, 48.0);
-            float alphaI = max(u.ptTuning.w, 1.0 / indHistLen);
-            float alphaM = max(0.12, 1.0 / indHistLen);
+            if (hasCurrInd) {
+                indHistLen = min(prevLenI + 1.0, 48.0);
+                float alphaI = max(u.ptTuning.w, 1.0 / indHistLen);
+                accumInd = mix(prevIndRgb, currInd, alphaI);
+            } else {
+                // Checkerboard-skipped pixel: preserve clean reprojected GI history without introducing lag or zeros
+                indHistLen = prevLenI;
+                accumInd = prevIndRgb;
+            }
+            float alphaM = max(0.12, 1.0 / max(indHistLen, 1.0));
 
             accumDirect = mix(prevDirRgb, currRad, alphaD);
-            accumInd = mix(prevIndRgb, currInd, alphaI);
             moments = mix(prevMom, currMom, alphaM);
         }
     }

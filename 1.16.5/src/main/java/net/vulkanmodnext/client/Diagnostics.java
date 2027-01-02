@@ -5,7 +5,7 @@ import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.world.WorldEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.ModList;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.lwjgl.opengl.GL11C;
@@ -441,7 +441,7 @@ public final class Diagnostics {
         out.println("  " + nonDefaultSettings());
         writeVanillaCounters(out, mc);
 
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context == null) {
             out.println("  vulkan: not initialized");
         } else {

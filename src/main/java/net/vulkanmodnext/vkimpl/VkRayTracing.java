@@ -108,6 +108,10 @@ final class VkRayTracing {
     private boolean broken;
     private boolean submitted;
 
+    boolean isBroken() {
+        return broken;
+    }
+
     private long scratchBuffer;
     private long scratchMemory;
     private long scratchAddress;
@@ -207,6 +211,10 @@ final class VkRayTracing {
         boolean packed;
         /** See {@link #KIND_SOLID}: what a ray is allowed to see through. */
         int kind;
+        double distSq;
+        long pendingOffset;
+        int pendingSize;
+        long pendingVersion;
     }
 
     /**
@@ -332,6 +340,16 @@ final class VkRayTracing {
      */
     private VkChunkMirror.Entry[] entryScratch = new VkChunkMirror.Entry[0];
     private final java.util.ArrayList<Blas> buildScratch = new java.util.ArrayList<Blas>();
+    private final java.util.ArrayList<Blas> staleScratch = new java.util.ArrayList<Blas>();
+    private static final double NEAR_PRIORITY_DIST_SQ = 32.0 * 32.0;
+    private static final java.util.Comparator<Blas> STALE_PRIORITY = (a, b) -> {
+        boolean aNearMod = a.structure != 0 && a.distSq <= NEAR_PRIORITY_DIST_SQ;
+        boolean bNearMod = b.structure != 0 && b.distSq <= NEAR_PRIORITY_DIST_SQ;
+        if (aNearMod != bNearMod) {
+            return aNearMod ? -1 : 1;
+        }
+        return Double.compare(a.distSq, b.distSq);
+    };
 
     private void buildFrame(int[] chunks, int chunkCount, VkChunkMirror mirror, long frameIndex,
                             double viewX, double viewY, double viewZ) {
@@ -349,6 +367,7 @@ final class VkRayTracing {
         live.clear();
         java.util.ArrayList<Blas> toBuild = buildScratch;
         toBuild.clear();
+        staleScratch.clear();
         long geometryAddress = bufferAddress(mirror.geometryBuffer());
         if (geometryAddress == 0) {
             return;
@@ -357,7 +376,8 @@ final class VkRayTracing {
         long geometryEnd = mirror.geometryCapacity();
 
         long nowNanos = System.nanoTime();
-        for (int c = 0; c < chunkCount && live.size() < maxStructures; c++) {
+        double maxDistSq = (double) radius * radius;
+        for (int c = 0; c < chunkCount; c++) {
             VkChunkMirror.Entry entry = entries[c];
             int chunkStride = VertexLayout.stride();
             if (entry == null || entry.size < chunkStride || entry.size % chunkStride != 0) {
@@ -381,7 +401,8 @@ final class VkRayTracing {
             double dx = chunks[c * 4 + 1] - viewX;
             double dy = chunks[c * 4 + 2] - viewY;
             double dz = chunks[c * 4 + 3] - viewZ;
-            if (sectionDistSq(dx, dy, dz) > (double) radius * radius) {
+            double distSq = sectionDistSq(dx, dy, dz);
+            if (distSq > maxDistSq) {
                 continue;
             }
             int slot = chunks[c * 4];
@@ -390,10 +411,13 @@ final class VkRayTracing {
                 blas = new Blas();
                 blas.mirrorSlot = slot;
                 structures.put(slot, blas);
+            } else if (blas.touchedFrame == frameIndex) {
+                continue;
             }
             blas.x = (float) dx;
             blas.y = (float) dy;
             blas.z = (float) dz;
+            blas.distSq = distSq;
             blas.worldX = chunks[c * 4 + 1];
             blas.worldY = chunks[c * 4 + 2];
             blas.worldZ = chunks[c * 4 + 3];
@@ -413,19 +437,26 @@ final class VkRayTracing {
                     || blas.sourceSize != entry.size
                     || blas.sourceVersion != entry.version;
             if (stale) {
-                if (toBuild.size() < budget) {
-                    blas.sourceOffset = entry.offset;
-                    blas.sourceSize = entry.size;
-                    blas.sourceVersion = entry.version;
-                    toBuild.add(blas);
-                    live.add(blas);
-                } else if (!pathTracingActive && blas.structure != 0) {
-                    live.add(blas);
-                }
-                // In path tracing mode, never emit a stale BLAS whose old
-                // geometryBuffer range may have been reused by another chunk
-                // (prevents F3+A texture corruption such as grass replacing lava).
-            } else {
+                blas.pendingOffset = entry.offset;
+                blas.pendingSize = entry.size;
+                blas.pendingVersion = entry.version;
+                staleScratch.add(blas);
+            } else if (live.size() < maxStructures) {
+                live.add(blas);
+            }
+        }
+
+        if (!staleScratch.isEmpty()) {
+            if (staleScratch.size() > 1) {
+                staleScratch.sort(STALE_PRIORITY);
+            }
+            int buildLimit = Math.min(budget, Math.max(0, maxStructures - live.size()));
+            for (int i = 0; i < staleScratch.size() && i < buildLimit; i++) {
+                Blas blas = staleScratch.get(i);
+                blas.sourceOffset = blas.pendingOffset;
+                blas.sourceSize = blas.pendingSize;
+                blas.sourceVersion = blas.pendingVersion;
+                toBuild.add(blas);
                 live.add(blas);
             }
         }
@@ -702,13 +733,13 @@ final class VkRayTracing {
             MemoryUtil.memPutFloat(at + 40, scale);
             MemoryUtil.memPutFloat(at + 44, blas.z + shift);
             // instanceCustomIndex 24 bits, mask 8 bits.
-            // Bit 0 (0x01): solid, foliage (and creatures in legacy RT)
+            // Bit 0 (0x01): solid and foliage terrain
             // Bit 1 (0x02): cutout plants (grass/flowers/torches)
             // Bit 2 (0x04): translucent (water/ice/stained glass)
-            // Bit 3 (0x08): creatures in path-tracing mode (excluded from primary rays, included in shadows/reflections)
+            // Bit 3 (0x08): creatures (separate from terrain so held/entity lights never self-shadow on the carrier)
             int mask = blas.kind == KIND_CUTOUT ? 0x02
                     : (blas.kind == KIND_TRANSLUCENT ? 0x04
-                    : (blas.kind == KIND_CREATURE && pathTracingActive ? 0x08 : 0x01));
+                    : (blas.kind == KIND_CREATURE ? 0x08 : 0x01));
             MemoryUtil.memPutInt(at + 48, (mask << 24) | (blas.kind & 0xFFFFFF));
             // shaderBindingTableRecordOffset 24 bits, flags 8 bits.
             MemoryUtil.memPutInt(at + 52, 0);
@@ -730,7 +761,9 @@ final class VkRayTracing {
             MemoryUtil.memPutFloat(metaAt + 16, blas.x);
             MemoryUtil.memPutFloat(metaAt + 20, blas.y);
             MemoryUtil.memPutFloat(metaAt + 24, blas.z);
-            int metaFlags = (blas.kind & 0xF) | (blas.packed ? 0x10 : 0) | ((vertexCount & 0xFFFFFF) << 8);
+            boolean wide32 = !blas.packed && blas.kind != KIND_CREATURE && VertexLayout.SOURCE_STRIDE == 32;
+            int metaFlags = (blas.kind & 0xF) | (blas.packed ? 0x10 : 0) | (wide32 ? 0x20 : 0)
+                    | ((vertexCount & 0xFFFFFF) << 8);
             MemoryUtil.memPutInt(metaAt + 28, metaFlags);
             metaAt += 32;
         }
@@ -1231,7 +1264,7 @@ final class VkRayTracing {
 
     private int buildsPerFrame() {
         int base = intProperty("vulkanmodnext.rayTracingBuilds", 32);
-        return pathTracingActive ? Math.max(base, 256) : base;
+        return pathTracingActive ? Math.max(base, 512) : base;
     }
 
     private int maxStructures() {

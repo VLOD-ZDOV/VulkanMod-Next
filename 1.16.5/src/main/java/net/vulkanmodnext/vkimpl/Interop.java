@@ -36,7 +36,7 @@ import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.Locale;
 
-import static net.vulkanmodnext.VkStack.push;
+import static net.vulkanmodnext.vkimpl.VkStack.push;
 import static org.lwjgl.vulkan.VK10.VK_SUCCESS;
 import static org.lwjgl.vulkan.VK11.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 import static org.lwjgl.vulkan.VK11.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;

@@ -5,6 +5,7 @@ import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.entity.Entity;
 import net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher;
 import net.minecraft.util.BlockRenderLayer;
+import net.vulkanmodnext.client.TerrainHooks;
 import net.vulkanmodnext.client.VanillaFrame;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -24,6 +25,7 @@ public abstract class VanillaFrameMixin {
     @Inject(method = "setupTerrain", at = @At("HEAD"))
     private void vulkanmodnext$beginSetupTerrain(Entity viewEntity, double partialTicks, ICamera camera,
                                                 int frameCount, boolean playerSpectator, CallbackInfo ci) {
+        TerrainHooks.beforeSetupTerrain();
         VanillaFrame.beginSetupTerrain();
     }
 

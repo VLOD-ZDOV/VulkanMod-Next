@@ -66,6 +66,8 @@ public final class Presets {
                     + "little haze.", Presets::coldFront),
             new Preset("Soft Film", "Beautiful, softer: a strong glow and a filmic tone over "
                     + "a hazier world.", Presets::softFilm),
+            new Preset("I have NASA PC", "Maximum visuals with no compromises: full Path Tracing, "
+                    + "6 bounces, 256-block RT radius, 100% scale, full-rate GI.", Presets::nasaPc),
     };
 
     private Presets() {
@@ -130,6 +132,9 @@ public final class Presets {
         look.put("particleFrustumCull", 1);
         look.put("maxParticles", 0);
         look.put("signTextDistance", 32);
+        look.put("pathTracing", 0);
+        look.put("ptNasaMode", 0);
+        look.put("ptRenderScale", 100);
         return look;
     }
 
@@ -224,6 +229,8 @@ public final class Presets {
         Map<String, Integer> look = base(64, 32, 5, false, false, 2);
         look.put("vulkanEntities", 0);
         look.put("smartLeaves", 1);
+        look.put("smartAnimations", 1);
+        look.put("particleFrustumCull", 1);
         look.put("maxParticles", 1000);
         look.put("signTextDistance", 24);
         Vanilla v = new Vanilla();
@@ -243,8 +250,10 @@ public final class Presets {
         look.put("vulkanEntities", 0);
         look.put("geometryBudgetMiB", 256);
         look.put("chunkBuildThreads", Math.max(1, coresForChunkBuilding() - 1));
-        look.put("renderScale", 75);
+        look.put("renderScale", 60);
         look.put("smartLeaves", 1);
+        look.put("smartAnimations", 1);
+        look.put("particleFrustumCull", 1);
         look.put("maxParticles", 400);
         look.put("signTextDistance", 16);
         Vanilla v = new Vanilla();
@@ -256,6 +265,41 @@ public final class Presets {
         v.renderDistanceCap = 8;
         v.fpsLimit = 60;
         v.vsync = true;
+        apply(look, v);
+    }
+
+    private static void nasaPc() {
+        Map<String, Integer> look = showcase();
+        look.put("rayTracing", 1);
+        look.put("rayTracingRadius", 256);
+        look.put("blockLightRadius", 48);
+        look.put("sunShadows", 100);
+        look.put("pathTracing", 1);
+        look.put("pathTracingBounces", 6);
+        look.put("ptStyle", 0);
+        look.put("ptRenderScale", 100);
+        look.put("ptExposure", 100);
+        look.put("ptGiStrength", 125);
+        look.put("ptDenoiser", 1);
+        look.put("ptClouds", 1);
+        look.put("ptNasaMode", 1);
+        look.put("heldFlashlight", 0);
+        look.put("renderScale", 100);
+        look.put("tracedLights", 8);
+        look.put("tracedBlockLight", 100);
+        look.put("temporalAccumulation", 85);
+        look.put("bloom", 45);
+        look.put("waterWaves", 100);
+        look.put("waterReflection", 100);
+        look.put("waterRefraction", 100);
+        look.put("waterCaustics", 100);
+        look.put("foliageSway", 80);
+        look.put("wetSurfaces", 90);
+        look.put("godRays", 60);
+        look.put("cloudShadows", 70);
+        look.put("ambientOcclusion", 80);
+        Vanilla v = showcaseVanilla();
+        v.renderDistanceCap = 24;
         apply(look, v);
     }
 

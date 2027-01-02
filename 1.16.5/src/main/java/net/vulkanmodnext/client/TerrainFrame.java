@@ -8,7 +8,7 @@ import net.minecraft.inventory.container.PlayerContainer;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL11C;
 import net.vulkanmodnext.mixin.LightTextureAccess;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 import net.vulkanmodnext.VulkanModNext;
 import net.vulkanmodnext.mixin.ChunkRenderAccess;
 import net.vulkanmodnext.mixin.WorldRendererAccess;
@@ -54,6 +54,7 @@ public final class TerrainFrame {
     private static int[] slots = new int[4096 * 4];
     private static final float[] mvp = new float[16];
     private static final float[] mv = new float[16];
+    private static boolean lastCameraInWater;
     private static final float[] proj = new float[16];
     private static Matrix4f frameProjection;
     private static final float[] sun = new float[3];
@@ -80,7 +81,7 @@ public final class TerrainFrame {
      */
     public static boolean layer(WorldRenderer renderer, RenderType layer, MatrixStack matrices,
                                 double viewX, double viewY, double viewZ) {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context == null || frameProjection == null) {
             return false;
         }
@@ -110,7 +111,7 @@ public final class TerrainFrame {
         }
     }
 
-    private static boolean gather(VkContext context, WorldRenderer renderer, RenderType layer,
+    private static boolean gather(VulkanBridge context, WorldRenderer renderer, RenderType layer,
                                   MatrixStack matrices,
                                   double viewX, double viewY, double viewZ) {
         // Leaving before the chunk walk when the layer is not ours: water and
@@ -144,6 +145,15 @@ public final class TerrainFrame {
             net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.ChunkRender chunk =
                     ((ChunkRenderAccess) entry).vulkanmodnext$chunk();
             if (chunk.getCompiledChunk().isEmpty(layer)) {
+                // Retire any mirrored geometry left over from before this layer became empty
+                // so ray tracing / path tracing drops removed blocks immediately.
+                VertexBuffer emptyBuf = chunk.getBuffer(layer);
+                if (emptyBuf != null) {
+                    int emptySlot = ((VertexBufferSlot) (Object) emptyBuf).vulkanmodnext$slot();
+                    if (emptySlot != ChunkSlots.UNASSIGNED) {
+                        ChunkMirror.onBufferDelete(emptySlot);
+                    }
+                }
                 empty++;
                 continue;
             }
@@ -269,7 +279,7 @@ public final class TerrainFrame {
      * what keeps our fog and the game's from disagreeing at the seam where our
      * terrain meets vanilla's entities.
      */
-    private static void handOverFrameState(VkContext context, MatrixStack matrices,
+    private static void handOverFrameState(VulkanBridge context, MatrixStack matrices,
                                            double viewX, double viewY, double viewZ) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level != null) {
@@ -284,6 +294,12 @@ public final class TerrainFrame {
             context.setSeaLevel(mc.level.getSeaLevel());
         } else {
             context.setRainStrength(0.0f);
+        }
+        boolean inWater = mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null
+                && mc.gameRenderer.getMainCamera().getFluidInCamera().is(net.minecraft.tags.FluidTags.WATER);
+        if (inWater != lastCameraInWater) {
+            lastCameraInWater = inWater;
+            System.setProperty("vulkanmodnext.cameraInWater", Boolean.toString(inWater));
         }
         captureClouds(mc, context);
 
@@ -336,7 +352,7 @@ public final class TerrainFrame {
         DynamicLights.handOver(context, frames, viewX, viewY, viewZ);
     }
 
-    private static void sendViewMatrices(VkContext context, MatrixStack matrices) {
+    private static void sendViewMatrices(VulkanBridge context, MatrixStack matrices) {
         if (matrices == null || frameProjection == null) {
             return;
         }
@@ -362,7 +378,7 @@ public final class TerrainFrame {
         }
     }
 
-    private static void captureClouds(Minecraft mc, VkContext context) {
+    private static void captureClouds(Minecraft mc, VulkanBridge context) {
         int texture = 0;
         float height = 128.0f;
         float drift = 0.0f;
@@ -391,14 +407,14 @@ public final class TerrainFrame {
 
     public static boolean sceneEffectsWillRun() {
         Minecraft mc = Minecraft.getInstance();
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         return mc != null && mc.level != null
                 && context != null && VulkanConfig.isTerrainEnabled()
                 && context.isSceneToneAvailable();
     }
 
     public static void onWorldUnload() {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context != null) {
             context.onWorldUnload();
         }
@@ -460,7 +476,7 @@ public final class TerrainFrame {
      * @return false when the lightmap does not exist yet, which happens for a
      *         few frames after a world opens
      */
-    private static boolean handOverTextures(VkContext context) {
+    private static boolean handOverTextures(VulkanBridge context) {
         int atlas = atlasTexture();
         int lightmap = lightmapTexture();
         if (lightmap <= 0 || atlas <= 0) {
@@ -584,7 +600,7 @@ public final class TerrainFrame {
      * again, and the only way to do that is to rebuild every chunk.
      */
     private static void updateVanillaBufferDrop() {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         boolean want = VulkanConfig.on("dropVanillaBuffers")
                 && !broken
                 && !net.vulkanmodnext.PatchQuarantine.coreMissedThisLaunch()
@@ -704,7 +720,7 @@ public final class TerrainFrame {
      * of the finished picture, and by then the glow is part of it.
      */
     public static void applySceneEffects(MatrixStack matrices) {
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context == null || !VulkanConfig.isTerrainEnabled()) {
             return;
         }

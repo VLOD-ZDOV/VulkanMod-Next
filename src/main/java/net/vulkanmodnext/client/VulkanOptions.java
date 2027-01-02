@@ -1827,6 +1827,24 @@ final class VulkanOptions {
                                         VulkanConfig.setDynamicLights(value);
                                     }
                                 }),
+                        new VSwitchOption("Held Flashlight",
+                                "Focus a light source held in your hand into a forward circular "
+                                        + "beam like a flashlight, instead of lighting evenly in "
+                                        + "every direction around you. Placed torches and dropped "
+                                        + "lights stay omnidirectional.",
+                                Cost.of(Level.NONE, Level.NONE, Level.NONE),
+                                "Only does anything while Dynamic Lights or Path Tracing is on.",
+                                new VSwitchOption.Access() {
+                                    @Override
+                                    public boolean get() {
+                                        return VulkanConfig.isHeldFlashlight();
+                                    }
+
+                                    @Override
+                                    public void set(boolean value) {
+                                        VulkanConfig.setHeldFlashlight(value);
+                                    }
+                                }),
                         new VRangeOption("Directional Light",
                                 "How far dynamic light goes towards caring which way a surface is "
                                         + "turned. The game's own light is one number per block "
@@ -2950,7 +2968,7 @@ final class VulkanOptions {
                                         + "Vulkan 1.2 and the acceleration-structure extension; if "
                                         + "the card cannot, the report says which part is missing.",
                                 Cost.of(Level.LOW, Level.MEDIUM, Level.HIGH),
-                                "Applies after the game restarts.",
+                                "Applies immediately on RT-capable GPUs.",
                                 new VSwitchOption.Access() {
                                     @Override
                                     public boolean get() {
@@ -2968,7 +2986,7 @@ final class VulkanOptions {
                                         + "multi-bounce global illumination, world-locked water/ice/glass "
                                         + "reflections and refractions, and Split Direct/Indirect SVGF.",
                                 Cost.of(Level.NONE, Level.HIGH, Level.MEDIUM),
-                                "Needs Terrain Acceleration Structures.",
+                                "Applies immediately; enables Terrain Acceleration Structures automatically.",
                                 new VSwitchOption.Access() {
                                     @Override
                                     public boolean get() {
@@ -3102,6 +3120,24 @@ final class VulkanOptions {
                                     @Override
                                     public void set(boolean value) {
                                         VulkanConfig.setPtClouds(value);
+                                    }
+                                }),
+                        new VRangeOption("PT Render Scale",
+                                "Internal resolution scale for Full Path Tracing (50% to 100%) "
+                                        + "with Contrast Adaptive Sharpening upscale. Setting 70-75% "
+                                        + "nearly doubles FPS at 1440p/4K with crisp image quality.",
+                                Cost.of(Level.NONE, Level.HIGH, Level.LOW),
+                                "Applies immediately in Path Tracing mode.",
+                                50, 100, 5, "%", "50%",
+                                new VRangeOption.Access() {
+                                    @Override
+                                    public int get() {
+                                        return VulkanConfig.getPtRenderScale();
+                                    }
+
+                                    @Override
+                                    public void set(int value) {
+                                        VulkanConfig.setPtRenderScale(value);
                                     }
                                 }),
                         new VRangeOption("Ray Traced Sun Shadows",

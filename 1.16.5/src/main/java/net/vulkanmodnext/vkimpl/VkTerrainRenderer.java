@@ -84,7 +84,7 @@ import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 
-import static net.vulkanmodnext.VkStack.push;
+import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
@@ -366,6 +366,8 @@ final class VkTerrainRenderer {
     private int[] spriteOverlays = new int[64];
     /** Which batches are the shimmer of enchanted armour rather than a skin. */
     private boolean[] spriteGlints = new boolean[64];
+    /** Shadow-only creature batches (first-person self-shadow in RT BLAS, not rasterized). */
+    private boolean[] spriteShadowOnly = new boolean[64];
     private int spriteBatchCount;
     private int spriteFrameVertices;
     private int spriteFrameBatches;
@@ -1134,8 +1136,18 @@ final class VkTerrainRenderer {
     synchronized void onWorldUnload() {
         hasPreviousFrame = false;
         accumHasHistory = false;
+        foliageCount = 0;
+        cutoutCount = 0;
+        translucentCount = 0;
+        translucentRecordedFrame = -1L;
+        if (creatureVertexCount != null) {
+            java.util.Arrays.fill(creatureVertexCount, 0);
+        }
         if (rayTracing != null) {
             rayTracing.clearWorld();
+        }
+        if (pathTracer != null) {
+            pathTracer.releaseImages();
         }
     }
 
@@ -1411,7 +1423,7 @@ final class VkTerrainRenderer {
         // game's semaphore signal names for it, not the one the opaque pass
         // left it in: OpenGL wrote the game's depth into it in between.
         int depthLayout = withTranslucent && !release ? depthHandoffLayout() : sharedDepthLayout();
-        VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.callocStack(count, stack);
+        VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(count, stack);
         long[] images = {colorImage, depthImage, translucentImage};
         int[] aspects = {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT};
@@ -1566,6 +1578,15 @@ final class VkTerrainRenderer {
         if (atlasImage == 0 || headerCount == 0 || pixelCount == 0) {
             return;
         }
+        int kept = 0;
+        for (int i = 0; i < headerCount; i += 6) {
+            if (header[i] - atlasBaseLevel >= 0) {
+                kept += 6;
+            }
+        }
+        if (kept == 0) {
+            return;
+        }
         int bytes = pixelCount * 4;
         if (atlasPendingBytes + bytes > ATLAS_PENDING_MAX_BYTES) {
             // Frames have stopped coming. Start again from this tick rather than
@@ -1576,9 +1597,9 @@ final class VkTerrainRenderer {
             atlasPendingDropped++;
         }
         ensurePendingCapacity(atlasPendingBytes + bytes);
-        if (atlasPendingHeaderCount + headerCount > atlasPendingHeader.length) {
+        if (atlasPendingHeaderCount + kept > atlasPendingHeader.length) {
             atlasPendingHeader = java.util.Arrays.copyOf(atlasPendingHeader,
-                    Math.max(atlasPendingHeaderCount + headerCount, atlasPendingHeader.length * 2));
+                    Math.max(atlasPendingHeaderCount + kept, atlasPendingHeader.length * 2));
         }
         // The game's pixels are 0xAARRGGBB in an int; the image wants the bytes
         // in the order red, green, blue, alpha. Written straight into the
@@ -1595,28 +1616,22 @@ final class VkTerrainRenderer {
         // The offsets in the header count pixels from the start of this tick's
         // array; they have to count from the start of everything waiting.
         int pixelsAlready = atlasPendingBytes / 4;
-        int kept = 0;
+        int written = 0;
         for (int i = 0; i < headerCount; i += 6) {
-            // Into this side's numbering, and dropped rather than remapped when
-            // it lands below the bottom of the mirror. Under flat colours the
-            // full-size levels are not in the image at all, so a copy still
-            // carrying the game's level number would write into whichever level
-            // happens to hold that number here — the wrong sprite, at the wrong
-            // size, once a tick.
             int level = header[i] - atlasBaseLevel;
             if (level < 0) {
                 continue;
             }
-            int at = atlasPendingHeaderCount + kept;
+            int at = atlasPendingHeaderCount + written;
             atlasPendingHeader[at] = level;
             atlasPendingHeader[at + 1] = header[i + 1];
             atlasPendingHeader[at + 2] = header[i + 2];
             atlasPendingHeader[at + 3] = header[i + 3];
             atlasPendingHeader[at + 4] = header[i + 4];
             atlasPendingHeader[at + 5] = header[i + 5] + pixelsAlready;
-            kept += 6;
+            written += 6;
         }
-        atlasPendingHeaderCount += kept;
+        atlasPendingHeaderCount += written;
         atlasPendingBytes += bytes;
         atlasTicksQueued++;
     }
@@ -1676,7 +1691,9 @@ final class VkTerrainRenderer {
      * to find that out.
      */
     private void recordAtlasUpload(MemoryStack stack) {
-        if (atlasPendingBytes == 0 || atlasImage == 0) {
+        if (atlasPendingBytes == 0 || atlasPendingHeaderCount == 0 || atlasImage == 0) {
+            atlasPendingBytes = 0;
+            atlasPendingHeaderCount = 0;
             return;
         }
         if (!pendingFitsAtlas()) {
@@ -1698,7 +1715,7 @@ final class VkTerrainRenderer {
         MemoryUtil.memCopy(MemoryUtil.memAddress(atlasPendingPixels),
                 atlasStagingMapped[slot], atlasPendingBytes);
 
-        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.callocStack(1, stack)
+        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
                 .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
                 .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
@@ -1711,11 +1728,13 @@ final class VkTerrainRenderer {
                 .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
                 .baseMipLevel(0).levelCount(VK_REMAINING_MIP_LEVELS)
                 .baseArrayLayer(0).layerCount(1);
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        int atlasReadStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | (ctx.isComputeCapable() ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
+        vkCmdPipelineBarrier(commandBuffer, atlasReadStages,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, barrier);
 
         int regions = atlasPendingHeaderCount / 6;
-        VkBufferImageCopy.Buffer copy = VkBufferImageCopy.callocStack(regions, stack);
+        VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(regions, stack);
         for (int r = 0; r < regions; r++) {
             int base = r * 6;
             final int level = atlasPendingHeader[base];
@@ -1742,7 +1761,7 @@ final class VkTerrainRenderer {
                 .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
                 .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, null, null, barrier);
+                atlasReadStages, 0, null, null, barrier);
 
         atlasPendingBytes = 0;
         atlasPendingHeaderCount = 0;
@@ -1762,7 +1781,7 @@ final class VkTerrainRenderer {
         // Only this slot's buffer, and only when this slot's fence has already
         // been waited on — which is true wherever this is called from.
         destroyAtlasStaging(slot);
-        VkBufferCreateInfo info = VkBufferCreateInfo.callocStack(stack)
+        VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                 .size(bytes)
                 .usage(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
@@ -1772,9 +1791,9 @@ final class VkTerrainRenderer {
             return false;
         }
         atlasStagingBuffer[slot] = pBuffer.get(0);
-        VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+        VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
         vkGetBufferMemoryRequirements(device(), atlasStagingBuffer[slot], req);
-        VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+        VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                 .allocationSize(req.size())
                 .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
@@ -1828,6 +1847,10 @@ final class VkTerrainRenderer {
     }
 
     synchronized void updateAtlas(int atlasGlId) {
+        updateAtlas(atlasGlId, false);
+    }
+
+    private synchronized void updateAtlas(int atlasGlId, boolean keepSpriteSheets) {
         ctx.ensureGlCapabilities();
         // Remembered so that the flat-colour switch can rebuild this copy on
         // the spot. It decides how much of the chain is mirrored, which is not
@@ -1837,9 +1860,11 @@ final class VkTerrainRenderer {
         // The atlas is rebuilt on a resource reload, and so is every other
         // sheet the game owns: their GL names are handed out again from
         // scratch. Keeping copies made from the old ones would draw last
-        // pack's rain.
-        forgetSpriteSheets();
-        try (MemoryStack stack = push()) {
+        // pack's rain. When only toggling Flat Block Colours, keep them.
+        if (!keepSpriteSheets) {
+            forgetSpriteSheets();
+        }
+        try (MemoryStack stack = stackPush()) {
             int previous = GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D);
             GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, atlasGlId);
             atlasWidth = GL11C.glGetTexLevelParameteri(GL11C.GL_TEXTURE_2D, 0, GL11C.GL_TEXTURE_WIDTH);
@@ -1886,10 +1911,12 @@ final class VkTerrainRenderer {
      * all — not to pull it and then drop it.
      */
     private ByteBuffer[] readAtlasLevels() {
+        int maxLevel = GL11C.glGetTexParameteri(GL11C.GL_TEXTURE_2D, GL12C.GL_TEXTURE_MAX_LEVEL);
+        int levelCap = maxLevel >= 0 ? maxLevel + 1 : 32;
         int levelCount = 0;
         int w = atlasWidth;
         int h = atlasHeight;
-        while (w >= 1 && h >= 1) {
+        while (w >= 1 && h >= 1 && levelCount < levelCap) {
             if (levelCount > 0
                     && GL11C.glGetTexLevelParameteri(GL11C.GL_TEXTURE_2D, levelCount,
                             GL11C.GL_TEXTURE_WIDTH) != w) {
@@ -1997,6 +2024,9 @@ final class VkTerrainRenderer {
             refreshSamplerIfNeeded();
         }
         if (layerOrdinal == LAYER_TRANSLUCENT) {
+            if (ctx.isRayTracingEnabled()) {
+                rememberForTracing(LAYER_TRANSLUCENT, chunks, chunkCount);
+            }
             // Its own pass, its own submission, and it runs after the opaque
             // frame has already been composited — so none of the state machine
             // below applies to it.
@@ -2007,6 +2037,9 @@ final class VkTerrainRenderer {
             // on the next frame's first layer.
             if (chunkCount > peakDrawsNeeded) {
                 peakDrawsNeeded = chunkCount;
+            }
+            if (!framePathTraced && chunkCount > indirectDrawCapacity) {
+                ensureDrawBatchCapacity(chunkCount);
             }
             long t = System.nanoTime();
             long waitBefore = translucentWaitNanos;
@@ -2022,31 +2055,49 @@ final class VkTerrainRenderer {
             firstFrameStage("targets shared with OpenGL");
             // Sized from the previous frame's largest layer as well, so a growth
             // step is not spent on SOLID only to be undone by CUTOUT.
-            ensureDrawBatchCapacity(Math.max(chunkCount, peakDrawsNeeded) * RUNS_PER_CHUNK);
+            boolean ptWanted = pathTracingWanted();
+            if (!ptWanted && framePathTraced && pathTracer != null) {
+                pathTracer.releaseImages();
+            }
+            int prevPeak = peakDrawsNeeded;
+            if (!ptWanted) {
+                ensureDrawBatchCapacity(Math.max(chunkCount, prevPeak) * RUNS_PER_CHUNK);
+            }
             peakDrawsNeeded = chunkCount;
-            beginFrame(mvp, mirror);
-            // Solid and leaves together, which is not what this did at first:
-            // it passed the solid list alone and called it "the whole of the
-            // terrain", and it is one of three opaque layers. What that looked
-            // like in the world is exactly what it was — a forest casting the
-            // shadows of its trunks and nothing else, long lone sticks lying
-            // across the ground with no canopy over them.
-            //
-            // Leaves and nothing further. The layer after this one is crossed
-            // quads — grass, flowers, torches, rails — and a ray sees the quad
-            // rather than the texture on it, so a tuft of grass would throw the
-            // shadow of the whole square it is drawn on. A leaf block is a cube
-            // and reads correctly as one.
-            //
-            // The leaf list is the previous frame's, because this layer is
-            // drawn first and that one has not arrived yet. A frame of lag in
-            // which chunks cast shadows is not something anybody can see; the
-            // alternative is building the structures a layer later and having
-            // the solid pass trace against structures that do not include it.
+            beginFrame(mvp, mirror, ptWanted);
             int traced = combineForTracing(chunks, chunkCount);
             updateRayTracing(tracedChunks, traced, mirror, viewX, viewY, viewZ);
+            if (ptWanted) {
+                if (pathTracer == null) {
+                    pathTracer = new VkPathTracer(ctx, framesInFlight, pipelineCacheHandle);
+                }
+                float seconds = frozenSeconds >= 0.0f
+                        ? frozenSeconds
+                        : (float) (((System.nanoTime() - startedNanos) / 1_000_000L) % 3_600_000L) / 1000.0f;
+                framePathTraced = pathTracer.recordCompute(
+                        commandBuffer, activeFrameSlot, width, height, renderPass,
+                        rayTracing, atlasView, atlasSampler,
+                        mvp, viewX, viewY, viewZ,
+                        sunDirection, fogState, rainStrength, seconds,
+                        dynamicLights, dynamicLightCount, pathTracingBounces(),
+                        materialSprites, materialSpriteCount);
+                if (!framePathTraced) {
+                    // Grow draw batches BEFORE opening the render pass so we never update a bound descriptor set.
+                    ensureDrawBatchCapacity(Math.max(chunkCount, prevPeak) * RUNS_PER_CHUNK);
+                    pathTracer.resetHistory();
+                }
+                beginMainRenderPass();
+                if (framePathTraced) {
+                    pathTracer.recordPresent(commandBuffer);
+                }
+            } else {
+                if (framePathTraced && pathTracer != null) {
+                    pathTracer.resetHistory();
+                }
+                framePathTraced = false;
+            }
         } else if ((layerOrdinal == LAYER_CUTOUT_MIPPED || layerOrdinal == LAYER_CUTOUT)
-                && TRACE_FOLIAGE && ctx.isRayTracingEnabled()) {
+                && (TRACE_FOLIAGE || pathTracingWanted()) && ctx.isRayTracingEnabled()) {
             rememberForTracing(layerOrdinal, chunks, chunkCount);
             if (chunkCount > peakDrawsNeeded) {
                 peakDrawsNeeded = chunkCount;
@@ -2057,9 +2108,11 @@ final class VkTerrainRenderer {
         if (!frameOpen) {
             return false; // out-of-order layer call (frame not started): let GL draw it
         }
-        long t0 = System.nanoTime();
-        drawChunks(layerOrdinal, chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
-        recordNanos += System.nanoTime() - t0;
+        if (!framePathTraced) {
+            long t0 = System.nanoTime();
+            drawChunks(layerOrdinal, chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
+            recordNanos += System.nanoTime() - t0;
+        }
         if (layerOrdinal == 2) {
             long t1 = System.nanoTime();
             submitFrame();
@@ -2336,9 +2389,24 @@ final class VkTerrainRenderer {
     private int foliageCount;
     private int[] cutoutChunks = new int[0];
     private int cutoutCount;
+    private int[] translucentChunks = new int[0];
+    private int translucentCount;
     /** Where each kind ends in the combined list; see {@link #combineForTracing}. */
     private int tracedSolidCount;
     private int tracedFoliageEnd;
+    private int tracedCutoutEnd;
+    private VkPathTracer pathTracer;
+    private boolean framePathTraced;
+
+    private boolean pathTracingWanted() {
+        return Boolean.getBoolean("vulkanmodnext.pathTracing")
+                && ctx.isPathTracingCapable()
+                && (pathTracer == null || !pathTracer.isBroken());
+    }
+
+    private int pathTracingBounces() {
+        return Math.max(1, Math.min(6, intProperty("vulkanmodnext.pathTracingBounces", 2)));
+    }
     /**
      * A way back out, because this doubles what the structures hold.
      *
@@ -2352,10 +2420,21 @@ final class VkTerrainRenderer {
     /** Solid and leaves in one array, which is what the structures are built from. */
     private int[] tracedChunks = new int[0];
 
+    private long translucentRecordedFrame = -1L;
+
     private void rememberForTracing(int layerOrdinal, int[] chunks, int chunkCount) {
+        int needed = chunkCount * 4;
+        if (layerOrdinal == LAYER_TRANSLUCENT) {
+            if (translucentChunks.length < needed) {
+                translucentChunks = new int[Math.max(needed, translucentChunks.length * 2)];
+            }
+            System.arraycopy(chunks, 0, translucentChunks, 0, needed);
+            translucentCount = chunkCount;
+            translucentRecordedFrame = frameCounter;
+            return;
+        }
         boolean leaves = layerOrdinal == LAYER_CUTOUT_MIPPED;
         int[] into = leaves ? foliageChunks : cutoutChunks;
-        int needed = chunkCount * 4;
         if (into.length < needed) {
             into = new int[Math.max(needed, into.length * 2)];
             if (leaves) {
@@ -2372,25 +2451,15 @@ final class VkTerrainRenderer {
         }
     }
 
-    /**
-     * Joins this frame's solid list to the last frame's leaves and plants.
-     *
-     * A chunk is one entry of four ints — the mirror slot and the origin — and
-     * the slot is per layer, so the lists can simply follow one another: no
-     * chunk appears twice, because a chunk's solid geometry, its leaves and its
-     * grass live in different vertex buffers with slots of their own.
-     *
-     * The order is the whole of how the kinds are told apart afterwards: solid
-     * first, then leaves, then everything else that is cut out. A structure
-     * built from a leaf quad has to be marked as see-through and one built from
-     * stone must not be, and this is where that is decided.
-     *
-     * @return how many chunks the combined array holds
-     */
     private int combineForTracing(int[] chunks, int chunkCount) {
+        if (translucentRecordedFrame < frameCounter) {
+            translucentCount = 0;
+        }
         tracedSolidCount = chunkCount;
         tracedFoliageEnd = chunkCount + foliageCount;
-        int total = tracedFoliageEnd + cutoutCount;
+        tracedCutoutEnd = tracedFoliageEnd + cutoutCount;
+        int addTranslucent = pathTracingWanted() ? translucentCount : 0;
+        int total = tracedCutoutEnd + addTranslucent;
         if (total == chunkCount) {
             tracedChunks = chunks;
             return chunkCount;
@@ -2401,6 +2470,9 @@ final class VkTerrainRenderer {
         System.arraycopy(chunks, 0, tracedChunks, 0, chunkCount * 4);
         System.arraycopy(foliageChunks, 0, tracedChunks, chunkCount * 4, foliageCount * 4);
         System.arraycopy(cutoutChunks, 0, tracedChunks, tracedFoliageEnd * 4, cutoutCount * 4);
+        if (addTranslucent > 0) {
+            System.arraycopy(translucentChunks, 0, tracedChunks, tracedCutoutEnd * 4, addTranslucent * 4);
+        }
         return total;
     }
 
@@ -2428,6 +2500,9 @@ final class VkTerrainRenderer {
             rayTracing.setCreatureGeometry(spriteVertexBuffers[previous],
                     (long) creatureFirstVertex[previous] * SPRITE_VERTEX_STRIDE,
                     creatureVertexCount[previous]);
+            if (previous >= 0 && previous < creatureLastReaderSlot.length) {
+                creatureLastReaderSlot[previous] = activeFrameSlot;
+            }
             // Moved by however far the view has come since they were drawn,
             // or a mob's shadow trails it by one frame of the camera's motion:
             // a tenth of a block walking, half a block flying.
@@ -2437,7 +2512,8 @@ final class VkTerrainRenderer {
         } else {
             rayTracing.setCreatureGeometry(0L, 0L, 0);
         }
-        rayTracing.setKindBounds(tracedSolidCount, tracedFoliageEnd);
+        rayTracing.setPathTracingActive(pathTracingWanted());
+        rayTracing.setKindBounds(tracedSolidCount, tracedFoliageEnd, tracedCutoutEnd);
         rayTracing.update(chunks, chunkCount, mirror, frameCounter,
                 activeFrameSlot, framesInFlight, viewX, viewY, viewZ);
         // Each frame slot has a structure of its own and descriptor sets of its
@@ -2456,17 +2532,33 @@ final class VkTerrainRenderer {
         if (structure == 0 || descriptorSet == 0) {
             return;
         }
-        // What this does on 1.12.2, and cannot do here: wait for the device,
-        // chain a VkWriteDescriptorSetAccelerationStructureKHR onto one
-        // descriptor write per batch of this frame slot, and point binding 7 at
-        // the structure. Only this slot's sets are touched — the other slots
-        // name structures their own frames are still reading.
-        //
-        // None of those types exist in LWJGL 3.2.2, and unlike the flags
-        // elsewhere there is no constant to stand in for a struct. Nothing
-        // reaches this either: no structure is ever built.
-        throw new UnsupportedOperationException(
-                "no acceleration structure on this version; see VkContext.rayTracingStatus()");
+        waitIdle();
+        try (MemoryStack stack = stackPush()) {
+            LongBuffer handle = stack.longs(structure);
+            org.lwjgl.vulkan.VkWriteDescriptorSetAccelerationStructureKHR structureInfo =
+                    org.lwjgl.vulkan.VkWriteDescriptorSetAccelerationStructureKHR.calloc(stack)
+                            .sType(org.lwjgl.vulkan.KHRAccelerationStructure
+                                    .VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR)
+                            .pAccelerationStructures(handle);
+            // Only this slot's sets: the other slots name the structures their
+            // own frames are still reading.
+            VkWriteDescriptorSet.Buffer writes =
+                    VkWriteDescriptorSet.calloc(BATCHES_PER_FRAME, stack);
+            for (int i = 0; i < BATCHES_PER_FRAME; i++) {
+                writes.get(i)
+                        .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+                        .pNext(structureInfo.address())
+                        .dstSet(drawDescriptorSets[slot * BATCHES_PER_FRAME + i]).dstBinding(7)
+                        // Not taken from pAccelerationStructures: the count in
+                        // the write is what the driver reads, and the chained
+                        // structure carries the handles it counts.
+                        .descriptorCount(1)
+                        .descriptorType(org.lwjgl.vulkan.KHRAccelerationStructure
+                                .VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+            }
+            vkUpdateDescriptorSets(device(), writes, null);
+        }
+        LOGGER.info("Shaders can now trace against the terrain");
     }
 
     private VkRayTracing rayTracing;
@@ -2534,7 +2626,10 @@ final class VkTerrainRenderer {
                         : depthBlit ? glTimeText(depthBlitTimer) + " by hardware copy"
                         : glTimeText(depthImportTimer))
                 .append('\n');
-        // Smart animations are a game-side feature and are not ported yet.
+        String animations = net.vulkanmodnext.client.AnimatedSprites.stats();
+        if (animations != null && Boolean.getBoolean("vulkanmodnext.smartAnimations")) {
+            sb.append(animations).append('\n');
+        }
         sb.append("  lightmap: ").append(lightmapUploads).append(" changes over ")
                 .append(lightmapFrames).append(" frames")
                 .append(lightmapFrames > 0
@@ -2664,14 +2759,14 @@ final class VkTerrainRenderer {
      * waited on, so the results are guaranteed to be available.
      */
     private void createQueryPool(MemoryStack stack) {
-        VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.mallocStack(stack);
+        VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.malloc(stack);
         vkGetPhysicalDeviceProperties(ctx.getPhysicalDevice(), props);
         timestampPeriod = props.limits().timestampPeriod();
 
         IntBuffer familyCount = stack.mallocInt(1);
         vkGetPhysicalDeviceQueueFamilyProperties(ctx.getPhysicalDevice(), familyCount, null);
         VkQueueFamilyProperties.Buffer families =
-                VkQueueFamilyProperties.mallocStack(familyCount.get(0), stack);
+                VkQueueFamilyProperties.malloc(familyCount.get(0), stack);
         vkGetPhysicalDeviceQueueFamilyProperties(ctx.getPhysicalDevice(), familyCount, families);
         int validBits = families.get(ctx.getGraphicsQueueFamily()).timestampValidBits();
 
@@ -2680,7 +2775,7 @@ final class VkTerrainRenderer {
             LOGGER.info("Graphics queue has no timestamp support; GPU timings unavailable");
             return;
         }
-        VkQueryPoolCreateInfo info = VkQueryPoolCreateInfo.callocStack(stack)
+        VkQueryPoolCreateInfo info = VkQueryPoolCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO)
                 .queryType(VK_QUERY_TYPE_TIMESTAMP)
                 // Four a slot, not two: the opaque pass takes the first pair
@@ -2796,8 +2891,8 @@ final class VkTerrainRenderer {
     // Frame assembly
     // ------------------------------------------------------------------
 
-    private void beginFrame(float[] mvp, VkChunkMirror mirror) {
-        try (MemoryStack stack = push()) {
+    private void beginFrame(float[] mvp, VkChunkMirror mirror, boolean deferRenderPass) {
+        try (MemoryStack stack = stackPush()) {
             // Queue uploads before this frame. The graphics queue preserves
             // submission order, so the vertex fetches below see device-local
             // copies without a CPU-side wait.
@@ -2842,6 +2937,7 @@ final class VkTerrainRenderer {
             // frames. Hashing 256 ints is far cheaper than writing 1 KiB of
             // staging and running two layout barriers plus a copy for data
             // the image already holds.
+            // Keep lightmap synced (hash-gated, ~0 cost) so Vulkan creatures/sprites stay lit
             lightmapDirty = true;
             lightmapFrames++;
             if (lightmapData != null) {
@@ -2858,7 +2954,7 @@ final class VkTerrainRenderer {
             }
 
             vkResetCommandBuffer(commandBuffer, 0);
-            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.callocStack(stack)
+            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                     .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             check(vkBeginCommandBuffer(commandBuffer, begin), "vkBeginCommandBuffer");
@@ -2885,47 +2981,44 @@ final class VkTerrainRenderer {
                 recordLightmapUpload(stack);
             }
 
-            VkClearValue.Buffer clears = VkClearValue.callocStack(2, stack);
+            refreshShaderSettings();
+            materialsBound = mirror != null && mirror.materialBuffer() != 0;
+            writeFrameUniforms(mvp, fogState);
+
+            if (!deferRenderPass) {
+                beginMainRenderPass();
+            }
+
+            frameOpen = true;
+        }
+    }
+
+    private void beginMainRenderPass() {
+        try (MemoryStack stack = stackPush()) {
+            VkClearValue.Buffer clears = VkClearValue.calloc(2, stack);
             clears.get(0).color()
                     .float32(0, 0.0f).float32(1, 0.0f).float32(2, 0.0f).float32(3, 0.0f);
             clears.get(1).depthStencil().depth(1.0f).stencil(0);
 
-            VkRenderPassBeginInfo rpBegin = VkRenderPassBeginInfo.callocStack(stack)
+            VkRenderPassBeginInfo rpBegin = VkRenderPassBeginInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO)
                     .renderPass(renderPass)
                     .framebuffer(framebuffer)
-                    .renderArea(VkRect2D.callocStack(stack)
-                            .extent(VkExtent2D.callocStack(stack).width(width).height(height)))
+                    .renderArea(VkRect2D.calloc(stack)
+                            .extent(VkExtent2D.calloc(stack).width(width).height(height)))
                     .pClearValues(clears);
             vkCmdBeginRenderPass(commandBuffer, rpBegin, VK_SUBPASS_CONTENTS_INLINE);
 
-            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
-                    0, stack.longs(descriptorSet), null);
+            // Descriptor sets are bound in drawChunks() after writeStructureDescriptors()
+            // so updating binding 7 (TLAS) never invalidates an already-bound set.
             vkCmdBindIndexBuffer(commandBuffer, quadIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
 
-            // The matrix and the fog are the same for every chunk and every
-            // layer, so they live in this frame's uniform buffer rather than
-            // being pushed again for each of them.
-            refreshShaderSettings();
-            // Asked here rather than remembered from last frame: the buffer
-            // appears the first time a chunk carries materials, and a shader
-            // told about it a frame late would read the one frame where the
-            // second binding is still the geometry buffer.
-            materialsBound = mirror != null && mirror.materialBuffer() != 0;
-            writeFrameUniforms(mvp, fogState);
-
-            // Standard (y-down) viewport: the GL-sourced matrices produce a
-            // vertically flipped image in Vulkan's convention, which is
-            // exactly GL's texture orientation — the composite pass and the
-            // depth readback then sample it without any flip.
-            org.lwjgl.vulkan.VkViewport.Buffer viewport = org.lwjgl.vulkan.VkViewport.callocStack(1, stack);
+            org.lwjgl.vulkan.VkViewport.Buffer viewport = org.lwjgl.vulkan.VkViewport.calloc(1, stack);
             viewport.get(0).x(0).y(0).width(width).height(height).minDepth(0.0f).maxDepth(1.0f);
             vkCmdSetViewport(commandBuffer, 0, viewport);
-            VkRect2D.Buffer scissor = VkRect2D.callocStack(1, stack);
-            scissor.get(0).extent(VkExtent2D.callocStack(stack).width(width).height(height));
+            VkRect2D.Buffer scissor = VkRect2D.calloc(1, stack);
+            scissor.get(0).extent(VkExtent2D.calloc(stack).width(width).height(height));
             vkCmdSetScissor(commandBuffer, 0, scissor);
-
-            frameOpen = true;
         }
     }
 
@@ -2944,7 +3037,7 @@ final class VkTerrainRenderer {
         // ordinary pipeline draws exactly what it always did.
         boolean traced = tracingWanted() && tracingPipelines[variant] != 0
                 && structureWritten[activeFrameSlot] == rayTracing.topLevel(activeFrameSlot);
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                     traced ? tracingPipelines[variant] : pipelines[variant]);
             // The only thing left that changes between draws. Per-chunk origins
@@ -3233,7 +3326,7 @@ final class VkTerrainRenderer {
                     + "apart. Expect a device loss with no obvious cause.");
         }
         frameSignalled = true;
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             vkCmdEndRenderPass(commandBuffer);
             // The readback copies out of the colour image, so it has to be
             // recorded while this queue still owns it.
@@ -3249,7 +3342,7 @@ final class VkTerrainRenderer {
             }
             check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
 
-            VkSubmitInfo submit = VkSubmitInfo.callocStack(stack)
+            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
                     .pCommandBuffers(stack.pointers(commandBuffer));
             if (SHARED_SEMAPHORES) {
@@ -3407,7 +3500,7 @@ final class VkTerrainRenderer {
         ByteBuffer pixels = MemoryUtil.memAlloc(w * h * 4);
         GL11C.glGetTexImage(GL11C.GL_TEXTURE_2D, 0, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, pixels);
         GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, previous);
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             destroySpriteImage(slot);
             long[] out = new long[3];
             createSampledImage(stack, w, h, new ByteBuffer[]{pixels}, out);
@@ -3446,6 +3539,11 @@ final class VkTerrainRenderer {
 
     synchronized boolean submitSprites(ByteBuffer vertices, int vertexCount, int slot, float cutoff,
                                        int overlay, boolean glint) {
+        return submitSprites(vertices, vertexCount, slot, cutoff, overlay, glint, false);
+    }
+
+    synchronized boolean submitSprites(ByteBuffer vertices, int vertexCount, int slot, float cutoff,
+                                       int overlay, boolean glint, boolean shadowOnly) {
         if (vertices == null || slot < 0 || slot >= SPRITE_SLOTS) {
             return false;
         }
@@ -3488,6 +3586,7 @@ final class VkTerrainRenderer {
         spriteCutoffs[b] = cutoff;
         spriteOverlays[b] = overlay;
         spriteGlints[b] = glint;
+        spriteShadowOnly[b] = shadowOnly;
         spriteScratchVertices += vertexCount;
         return true;
     }
@@ -3501,12 +3600,15 @@ final class VkTerrainRenderer {
         float[] cutoffs = new float[want];
         int[] overlays = new int[want];
         boolean[] glints = new boolean[want];
+        boolean[] shadowOnly = new boolean[want];
         System.arraycopy(spriteBatches, 0, batches, 0, spriteBatchCount * 3);
         System.arraycopy(spriteCutoffs, 0, cutoffs, 0, spriteBatchCount);
         System.arraycopy(spriteOverlays, 0, overlays, 0, spriteBatchCount);
         System.arraycopy(spriteGlints, 0, glints, 0, spriteBatchCount);
+        System.arraycopy(spriteShadowOnly, 0, shadowOnly, 0, spriteBatchCount);
         spriteOverlays = overlays;
         spriteGlints = glints;
+        spriteShadowOnly = shadowOnly;
         spriteBatches = batches;
         spriteCutoffs = cutoffs;
         return true;
@@ -3526,11 +3628,28 @@ final class VkTerrainRenderer {
      * and the shared index buffer — may be destroyed and rebuilt here, and
      * neither may be in flight when that happens.
      */
+    private final int[] creatureLastReaderSlot = new int[]{-1, -1, -1, -1};
+
     private boolean prepareSprites() {
+        int slot = activeFrameSlot;
+        if (creatureVertexCount != null && slot >= 0 && slot < creatureVertexCount.length) {
+            creatureVertexCount[slot] = 0;
+        }
         if (spriteBatchCount == 0 || spritePipeline == 0) {
             return false;
         }
-        int slot = activeFrameSlot;
+        // Wait for the exact submission that last read this creature vertex buffer via BDA/AS.
+        if (slot >= 0 && slot < creatureLastReaderSlot.length) {
+            int reader = creatureLastReaderSlot[slot];
+            if (reader >= 0 && fences != null && reader < fences.length && fences[reader] != 0L) {
+                int waitRes = vkWaitForFences(device(), fences[reader], true, 5_000_000_000L);
+                if (waitRes != VK_SUCCESS) {
+                    clearSprites();
+                    return false;
+                }
+            }
+            creatureLastReaderSlot[slot] = -1;
+        }
         long bytes = (long) spriteScratchVertices * SPRITE_VERTEX_STRIDE;
         if (!ensureSpriteVertexCapacity(slot, bytes)) {
             clearSprites();
@@ -3615,12 +3734,17 @@ final class VkTerrainRenderer {
     }
 
     /** Records this frame's sprite batches into the translucent pass. */
+    private static final int SPRITE_STAGE_CREATURES = 0;
+    private static final int SPRITE_STAGE_PARTICLES = 1;
+    private static final int SPRITE_STAGE_WEATHER = 2;
+
     /**
-     * @param creatures true to draw only the creature skins, false for
-     *                  everything else — the two live in different subpasses
-     *                  and cannot be recorded together
+     * @param stage {@link #SPRITE_STAGE_CREATURES} for creature skins (pass 1),
+     *              {@link #SPRITE_STAGE_PARTICLES} for particles drawn before water,
+     *              {@link #SPRITE_STAGE_WEATHER} for rain/snow drawn after water
      */
-    private void drawSprites(MemoryStack stack, VkCommandBuffer cmd, boolean creatures) {
+    private void drawSprites(MemoryStack stack, VkCommandBuffer cmd, int stage) {
+        boolean creatures = stage == SPRITE_STAGE_CREATURES;
         int slot = activeFrameSlot;
         long boundPipeline = 0;
         vkCmdBindVertexBuffers(cmd, 0, stack.longs(spriteVertexBuffers[slot]), stack.longs(0L));
@@ -3645,14 +3769,24 @@ final class VkTerrainRenderer {
         LongBuffer setHandle = stack.mallocLong(1);
         long boundTexture = 0;
         for (int b = 0; b < spriteBatchCount; b++) {
+            if (spriteShadowOnly[b]) {
+                continue;
+            }
             int first = spriteBatches[b * 3];
             int count = spriteBatches[b * 3 + 1];
             int sheet = spriteBatches[b * 3 + 2];
-            // Which half of the pass this batch belongs to. A creature skin is
-            // any slot past the game's own sheets, and those are drawn in the
-            // subpass that owns the depth attachment.
-            if ((sheet >= FIRST_SKIN_SLOT) != creatures) {
-                continue;
+            if (stage == SPRITE_STAGE_CREATURES) {
+                if (sheet < FIRST_SKIN_SLOT) {
+                    continue;
+                }
+            } else if (stage == SPRITE_STAGE_PARTICLES) {
+                if (sheet >= 2) {
+                    continue;
+                }
+            } else {
+                if (sheet != 2 && sheet != 3) {
+                    continue;
+                }
             }
             long set = spriteSets[sheet];
             // Slot 0 borrows the terrain's atlas and has no image of its own;
@@ -3717,17 +3851,19 @@ final class VkTerrainRenderer {
         long want = Math.max(bytes, 1L << 18);
         want = Long.highestOneBit(want) * 2;
         destroySpriteVertexBuffer(slot);
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             // Ray tracing reads creature geometry straight out of this buffer
             // to build a structure over it, so it needs an address and the
             // right to be a build input — asked for only where tracing is
             // actually on, because both are features a device has to have.
             int usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-            boolean traced = ctx.isRayTracingEnabled() && ctx.isRayQuerySupported();
+            boolean traced = ctx.isRayTracingEnabled();
             if (traced) {
-                usage |= 0; // the 1.2 and KHR_acceleration_structure bits, when reachable
+                usage |= org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                        | org.lwjgl.vulkan.KHRAccelerationStructure
+                                .VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
             }
-            VkBufferCreateInfo info = VkBufferCreateInfo.callocStack(stack)
+            VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(want)
                     .usage(usage)
@@ -3737,7 +3873,7 @@ final class VkTerrainRenderer {
                 return false;
             }
             long buffer = pBuffer.get(0);
-            VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+            VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
             vkGetBufferMemoryRequirements(device(), buffer, req);
             int type = findMemoryTypeOrNone(stack, req.memoryTypeBits(),
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -3745,7 +3881,7 @@ final class VkTerrainRenderer {
                 vkDestroyBuffer(device(), buffer, null);
                 return false;
             }
-            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(req.size())
                     .memoryTypeIndex(type);
@@ -3753,9 +3889,9 @@ final class VkTerrainRenderer {
                 // Asking for the address on the buffer is not enough: the
                 // memory under it has to be allocated knowing that an address
                 // will be taken, or the call to take one is invalid.
-                alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.callocStack(stack)
+                alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.calloc(stack)
                         .sType(org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
-                        .flags(0) // VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, when 1.2 is reachable
+                        .flags(org.lwjgl.vulkan.VK12.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
                         .address());
             }
             LongBuffer pMemory = stack.mallocLong(1);
@@ -3815,14 +3951,14 @@ final class VkTerrainRenderer {
             return;
         }
         waitIdle();
-        try (MemoryStack stack = push()) {
-            VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.callocStack(1, stack);
+        try (MemoryStack stack = stackPush()) {
+            VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.calloc(1, stack);
             info.get(0).sampler(sampler).imageView(view)
                     .imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            VkWriteDescriptorSet.Buffer write = VkWriteDescriptorSet.callocStack(1, stack);
+            VkWriteDescriptorSet.Buffer write = VkWriteDescriptorSet.calloc(1, stack);
             write.get(0)
                     .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                    .dstSet(spriteSets[slot]).dstBinding(0)
+                    .dstSet(spriteSets[slot]).dstBinding(0).descriptorCount(1)
                     .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo(info);
             vkUpdateDescriptorSets(device(), write, null);
         }
@@ -3940,7 +4076,7 @@ final class VkTerrainRenderer {
                     + "the next frame has nothing to wait for");
             return;
         }
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             IntBuffer noBuffers = stack.mallocInt(0);
             IntBuffer textures = stack.ints(glColorTexture, glDepthTexture);
             IntBuffer layouts = stack.ints(EXTSemaphore.GL_LAYOUT_SHADER_READ_ONLY_EXT,
@@ -4055,7 +4191,7 @@ final class VkTerrainRenderer {
         }
         int slot = activeFrameSlot;
         boolean sprites;
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             // Timed apart from everything after it, and that separation is the
             // whole point of this counter.
             //
@@ -4102,7 +4238,7 @@ final class VkTerrainRenderer {
 
             VkCommandBuffer cmd = translucentCommandBuffers[slot];
             check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(translucent)");
-            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.callocStack(stack)
+            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                     .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             check(vkBeginCommandBuffer(cmd, begin), "vkBeginCommandBuffer(translucent)");
@@ -4121,11 +4257,11 @@ final class VkTerrainRenderer {
             // Pass 1: creatures draw into translucentImage + depthImage + colorImage
             // so water refraction sees submerged entities and post-pass occlusion
             // reads the creature rather than the grass behind it.
-            VkClearValue.Buffer clears = VkClearValue.callocStack(1, stack);
+            VkClearValue.Buffer clears = VkClearValue.calloc(1, stack);
             clears.get(0).color().float32(0, 0.0f).float32(1, 0.0f).float32(2, 0.0f).float32(3, 0.0f);
-            VkRect2D renderArea = VkRect2D.callocStack(stack)
-                    .extent(VkExtent2D.callocStack(stack).width(width).height(height));
-            VkRenderPassBeginInfo rpBegin = VkRenderPassBeginInfo.callocStack(stack)
+            VkRect2D renderArea = VkRect2D.calloc(stack)
+                    .extent(VkExtent2D.calloc(stack).width(width).height(height));
+            VkRenderPassBeginInfo rpBegin = VkRenderPassBeginInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO)
                     .renderPass(creatureRenderPass)
                     .framebuffer(creatureFramebuffer)
@@ -4134,21 +4270,21 @@ final class VkTerrainRenderer {
             vkCmdBeginRenderPass(cmd, rpBegin, VK_SUBPASS_CONTENTS_INLINE);
 
             vkCmdBindIndexBuffer(cmd, quadIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
-            org.lwjgl.vulkan.VkViewport.Buffer viewport = org.lwjgl.vulkan.VkViewport.callocStack(1, stack);
+            org.lwjgl.vulkan.VkViewport.Buffer viewport = org.lwjgl.vulkan.VkViewport.calloc(1, stack);
             viewport.get(0).x(0).y(0).width(width).height(height).minDepth(0.0f).maxDepth(1.0f);
             vkCmdSetViewport(cmd, 0, viewport);
-            VkRect2D.Buffer scissor = VkRect2D.callocStack(1, stack);
-            scissor.get(0).extent(VkExtent2D.callocStack(stack).width(width).height(height));
+            VkRect2D.Buffer scissor = VkRect2D.calloc(1, stack);
+            scissor.get(0).extent(VkExtent2D.calloc(stack).width(width).height(height));
             vkCmdSetScissor(cmd, 0, scissor);
 
             if (sprites) {
-                drawSprites(stack, cmd, true);
+                drawSprites(stack, cmd, SPRITE_STAGE_CREATURES);
             }
             vkCmdEndRenderPass(cmd);
 
-            // Pass 2: particles, weather, and translucent terrain (water/glass)
-            // reading updated depthImage and colorImage.
-            VkRenderPassBeginInfo rpTranslucent = VkRenderPassBeginInfo.callocStack(stack)
+            // Pass 2: particles, translucent terrain (water/glass), then weather (rain/snow)
+            // matching vanilla render order so water never paints over rain and snow.
+            VkRenderPassBeginInfo rpTranslucent = VkRenderPassBeginInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO)
                     .renderPass(translucentRenderPass)
                     .framebuffer(translucentFramebuffer)
@@ -4159,17 +4295,23 @@ final class VkTerrainRenderer {
             vkCmdSetScissor(cmd, 0, scissor);
 
             if (sprites) {
-                drawSprites(stack, cmd, false);
+                drawSprites(stack, cmd, SPRITE_STAGE_PARTICLES);
+            }
+
+            if (!framePathTraced) {
+                VkCommandBuffer previous = commandBuffer;
+                commandBuffer = cmd;
+                try {
+                    drawChunks(LAYER_TRANSLUCENT, chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
+                } finally {
+                    commandBuffer = previous;
+                }
+            }
+
+            if (sprites) {
+                drawSprites(stack, cmd, SPRITE_STAGE_WEATHER);
             }
             clearSprites();
-
-            VkCommandBuffer previous = commandBuffer;
-            commandBuffer = cmd;
-            try {
-                drawChunks(LAYER_TRANSLUCENT, chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
-            } finally {
-                commandBuffer = previous;
-            }
 
             vkCmdEndRenderPass(cmd);
             if (timestampsSupported) {
@@ -4179,7 +4321,7 @@ final class VkTerrainRenderer {
             transferSharedImages(stack, cmd, true, true);
             check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(translucent)");
 
-            VkSubmitInfo submit = VkSubmitInfo.callocStack(stack)
+            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
                     .pCommandBuffers(stack.pointers(cmd));
             if (SHARED_SEMAPHORES) {
@@ -4247,7 +4389,7 @@ final class VkTerrainRenderer {
             GL11C.glFinish();
             return;
         }
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             IntBuffer noBuffers = stack.mallocInt(0);
             IntBuffer textures = depthShared && EXTERNAL_QUEUE_TRANSFER
                     ? stack.ints(glDepthTexture, glColorTexture)
@@ -4335,13 +4477,19 @@ final class VkTerrainRenderer {
 
     /** Blends the translucent target over the game's frame. */
     private void compositeTranslucent() {
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
+            // Export creature+terrain depth back to OpenGL's own depth buffer when
+            // sharedDepth is inactive, so post-pass occlusion/god-rays see creatures
+            // instead of plants behind them. Never read glDepthTexture while it is
+            // bound as the active FBO depth attachment (depthShared).
+            boolean writeDepth = !depthShared && glDepthTexture != 0
+                    && translucentWriteDepthUniform != -1 && translucentDepthUniform != -1;
             if (SHARED_SEMAPHORES) {
                 IntBuffer noBuffers = stack.mallocInt(0);
-                IntBuffer textures = depthShared && EXTERNAL_QUEUE_TRANSFER
+                IntBuffer textures = (depthShared || writeDepth) && EXTERNAL_QUEUE_TRANSFER
                         ? stack.ints(glTranslucentTexture, glColorTexture, glDepthTexture)
                         : stack.ints(glTranslucentTexture);
-                IntBuffer layouts = depthShared && EXTERNAL_QUEUE_TRANSFER
+                IntBuffer layouts = (depthShared || writeDepth) && EXTERNAL_QUEUE_TRANSFER
                         ? stack.ints(glSharedLayout(), glSharedLayout(), glSharedDepthLayout())
                         : stack.ints(glSharedLayout());
                 setFenceValue(glTranslucentWaitSemaphore, translucentSignalFenceValue);
@@ -4360,11 +4508,13 @@ final class VkTerrainRenderer {
             GL11C.glDisable(org.lwjgl.opengl.GL11.GL_ALPHA_TEST);
             GL11C.glDisable(GL11C.GL_CULL_FACE);
             GL11C.glDisable(GL11C.GL_SCISSOR_TEST);
-            boolean writeDepth = !depthShared && glDepthTexture != 0
-                    && translucentWriteDepthUniform != -1 && translucentDepthUniform != -1;
             if (writeDepth) {
+                // Vulkan already depth-tested every pixel in glTranslucentTexture against
+                // the full terrain + GL entity + VK creature depth buffer. Use GL_ALWAYS so
+                // water/portal pixels never Z-fight (+/-1 ULP) against D24 terrain depth
+                // while still updating GL depth for Vulkan-drawn creatures.
                 GL11C.glEnable(GL11C.GL_DEPTH_TEST);
-                GL11C.glDepthFunc(GL11C.GL_LEQUAL);
+                GL11C.glDepthFunc(GL11C.GL_ALWAYS);
                 GL11C.glDepthMask(true);
             } else {
                 GL11C.glDisable(GL11C.GL_DEPTH_TEST);
@@ -4426,7 +4576,7 @@ final class VkTerrainRenderer {
     }
 
     private void compositeInner() {
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             IntBuffer noBuffers = stack.mallocInt(0);
             IntBuffer textures = stack.ints(glColorTexture, glDepthTexture);
             IntBuffer layouts = stack.ints(EXTSemaphore.GL_LAYOUT_SHADER_READ_ONLY_EXT,
@@ -4503,7 +4653,7 @@ final class VkTerrainRenderer {
             // carries on undarkened, rather than taking the terrain renderer
             // down with it and dropping the player back to vanilla GL.
             boolean motion = false;
-            if (!motionFailed && motionWanted()) {
+            if (!framePathTraced && !motionFailed && motionWanted()) {
                 int frameFbo = GL11C.glGetInteger(GL30C.GL_FRAMEBUFFER_BINDING);
                 try {
                     motion = motionPass();
@@ -4517,7 +4667,7 @@ final class VkTerrainRenderer {
             // Between the two: it needs what the motion pass produced, and the
             // occlusion is computed from depth alone and has no grain to lose.
             accumApplied = false;
-            if (!accumFailed) {
+            if (!framePathTraced && !accumFailed) {
                 int frameFbo = GL11C.glGetInteger(GL30C.GL_FRAMEBUFFER_BINDING);
                 try {
                     accumApplied = accumPass(motion);
@@ -4532,7 +4682,7 @@ final class VkTerrainRenderer {
             // Not when the whole scene is being darkened later instead: the
             // same corners would be shaded twice, once here from a depth image
             // holding only blocks and once there from one holding everything.
-            if (aoWanted() && !sceneOcclusion && !aoFailed) {
+            if (!framePathTraced && aoWanted() && !sceneOcclusion && !aoFailed) {
                 int frameFbo = GL11C.glGetInteger(GL30C.GL_FRAMEBUFFER_BINDING);
                 try {
                     ao = aoPass(glDepthTexture);
@@ -4610,7 +4760,7 @@ final class VkTerrainRenderer {
             // after the whole frame would have to tell sky from a distant hill,
             // and the only thing that could answer is a depth buffer the game
             // keeps as a renderbuffer and will not let anyone read.
-            if (skyGradient > 0.0f && fogState[3] > 0.5f) {
+            if (!framePathTraced && skyGradient > 0.0f && fogState[3] > 0.5f) {
                 paintSkyGradient();
             }
 
@@ -6058,7 +6208,7 @@ final class VkTerrainRenderer {
     }
 
     private void applySceneOcclusionTimed(int sceneTexture) {
-        boolean wantOcclusion = sceneOcclusion && !aoFailed && aoWanted();
+        boolean wantOcclusion = !framePathTraced && sceneOcclusion && !aoFailed && aoWanted();
         boolean wantRays = godRaysWanted();
         if ((!wantOcclusion && !wantRays) || sceneTexture == 0
                 || width <= 0 || height <= 0) {
@@ -6077,7 +6227,7 @@ final class VkTerrainRenderer {
         // pass could not produce black, which was true and did not matter,
         // because the question was never what it computed.
         if (sceneStateAsFound == null) {
-            try (MemoryStack stack = push()) {
+            try (MemoryStack stack = stackPush()) {
                 java.nio.ByteBuffer mask = stack.malloc(4);
                 GL11C.glGetBooleanv(GL11C.GL_COLOR_WRITEMASK, mask);
                 sceneStateAsFound = "colour write "
@@ -6842,7 +6992,7 @@ final class VkTerrainRenderer {
      * therefore the last way to ask.
      */
     private String probeCentre(int fbo) {
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             java.nio.FloatBuffer px = stack.mallocFloat(4);
             // A value the frame cannot hold, so that "the read did not happen"
             // and "the pixel really is black" stop reading the same. The first
@@ -7497,7 +7647,7 @@ final class VkTerrainRenderer {
         if (readbackBuffer == 0) {
             return;
         }
-        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.callocStack(1, stack);
+        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack);
         barrier.get(0)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
                 .srcAccessMask(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
@@ -7513,7 +7663,7 @@ final class VkTerrainRenderer {
         vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, barrier);
 
-        VkBufferImageCopy.Buffer region = VkBufferImageCopy.callocStack(1, stack);
+        VkBufferImageCopy.Buffer region = VkBufferImageCopy.calloc(1, stack);
         region.get(0).imageOffset(o -> o.x(0).y(Math.max(0, height / 2 - READBACK_ROWS / 2)).z(0));
         region.get(0).imageExtent(e -> e.width(width).height(READBACK_ROWS).depth(1));
         region.get(0).imageSubresource()
@@ -7630,7 +7780,7 @@ final class VkTerrainRenderer {
     }
 
     private void recordLightmapUpload(MemoryStack stack) {
-        VkImageMemoryBarrier.Buffer toTransfer = VkImageMemoryBarrier.callocStack(1, stack);
+        VkImageMemoryBarrier.Buffer toTransfer = VkImageMemoryBarrier.calloc(1, stack);
         toTransfer.get(0)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
                 .srcAccessMask(lightmapImageInitialized ? VK_ACCESS_SHADER_READ_BIT : 0)
@@ -7648,14 +7798,14 @@ final class VkTerrainRenderer {
                 lightmapImageInitialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, toTransfer);
 
-        VkBufferImageCopy.Buffer region = VkBufferImageCopy.callocStack(1, stack);
+        VkBufferImageCopy.Buffer region = VkBufferImageCopy.calloc(1, stack);
         region.get(0).imageExtent(e -> e.width(LIGHTMAP_SIZE).height(LIGHTMAP_SIZE).depth(1));
         region.get(0).imageSubresource()
                 .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0).baseArrayLayer(0).layerCount(1);
         vkCmdCopyBufferToImage(commandBuffer, lightmapStagingBuffer[activeFrameSlot], lightmapImage,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
 
-        VkImageMemoryBarrier.Buffer toShader = VkImageMemoryBarrier.callocStack(1, stack);
+        VkImageMemoryBarrier.Buffer toShader = VkImageMemoryBarrier.calloc(1, stack);
         toShader.get(0)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
                 .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
@@ -7682,8 +7832,8 @@ final class VkTerrainRenderer {
             return;
         }
         LOGGER.info("{}", VertexLayout.describe());
-        try (MemoryStack stack = push()) {
-            VkCommandPoolCreateInfo poolInfo = VkCommandPoolCreateInfo.callocStack(stack)
+        try (MemoryStack stack = stackPush()) {
+            VkCommandPoolCreateInfo poolInfo = VkCommandPoolCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
                     .flags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
                     .queueFamilyIndex(ctx.getGraphicsQueueFamily());
@@ -7692,7 +7842,7 @@ final class VkTerrainRenderer {
             commandPool = pPool.get(0);
             createQueryPool(stack);
 
-            VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.callocStack(stack)
+            VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
                     .commandPool(commandPool)
                     .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
@@ -7701,7 +7851,7 @@ final class VkTerrainRenderer {
             check(vkAllocateCommandBuffers(device(), allocInfo, pCmd), "vkAllocateCommandBuffers(terrain)");
             commandBuffers = new VkCommandBuffer[framesInFlight];
             fences = new long[framesInFlight];
-            VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.callocStack(stack)
+            VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
                     .flags(VK_FENCE_CREATE_SIGNALED_BIT);
             LongBuffer pFence = stack.mallocLong(1);
@@ -7728,7 +7878,7 @@ final class VkTerrainRenderer {
             }
 
             if (SHARED_SEMAPHORES) {
-                VkExportSemaphoreCreateInfo export = VkExportSemaphoreCreateInfo.callocStack(stack)
+                VkExportSemaphoreCreateInfo export = VkExportSemaphoreCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO)
                         .handleTypes(Interop.semaphoreHandleType());
                 // Windows hands out a handle with access rights attached, and the
@@ -7739,7 +7889,7 @@ final class VkTerrainRenderer {
                 // under the process. Asking for full access costs nothing and is
                 // what the specification expects for an exported Win32 handle.
                 long exportChain = Interop.appendWin32SemaphoreRights(stack, export.address());
-                VkSemaphoreCreateInfo semInfo = VkSemaphoreCreateInfo.callocStack(stack)
+                VkSemaphoreCreateInfo semInfo = VkSemaphoreCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
                         .pNext(exportChain);
                 LongBuffer pSem = stack.mallocLong(1);
@@ -7773,7 +7923,7 @@ final class VkTerrainRenderer {
     }
 
     private long createAtlasSampler(MemoryStack stack) {
-        VkSamplerCreateInfo info = VkSamplerCreateInfo.callocStack(stack)
+        VkSamplerCreateInfo info = VkSamplerCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)
                 .magFilter(VK_FILTER_NEAREST)
                 .minFilter(VK_FILTER_NEAREST)
@@ -7840,7 +7990,7 @@ final class VkTerrainRenderer {
         // texture with one level and no flat-colour setting. None of it was
         // ever true of this sampler. The overwrite has gone with it — the
         // values below are the ones that were reaching the driver anyway.
-        VkSamplerCreateInfo samplerInfo = VkSamplerCreateInfo.callocStack(stack)
+        VkSamplerCreateInfo samplerInfo = VkSamplerCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)
                 .magFilter(VK_FILTER_LINEAR)
                 .minFilter(VK_FILTER_LINEAR)
@@ -7857,7 +8007,7 @@ final class VkTerrainRenderer {
         // picture must not come back with the other side of it — the same
         // default that had the corner shading reading the far edge of the
         // screen, and the reason that one is now said out loud everywhere.
-        VkSamplerCreateInfo sceneSamplerInfo = VkSamplerCreateInfo.callocStack(stack)
+        VkSamplerCreateInfo sceneSamplerInfo = VkSamplerCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)
                 .magFilter(VK_FILTER_NEAREST).minFilter(VK_FILTER_NEAREST)
                 .addressModeU(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
@@ -7877,7 +8027,7 @@ final class VkTerrainRenderer {
 
         boolean tracing = ctx.isRayTracingEnabled() && ctx.isRayQuerySupported();
         VkDescriptorSetLayoutBinding.Buffer bindings =
-                VkDescriptorSetLayoutBinding.callocStack(tracing ? 7 : 6, stack);
+                VkDescriptorSetLayoutBinding.calloc(tracing ? 7 : 6, stack);
         bindings.get(0).binding(0)
                 .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                 .descriptorCount(1)
@@ -7914,26 +8064,28 @@ final class VkTerrainRenderer {
             // the driver can trace: a layout naming a descriptor type an
             // extension brought in is not creatable without that extension.
             bindings.get(6).binding(7)
-                    .descriptorType(0) // VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                    .descriptorType(org.lwjgl.vulkan.KHRAccelerationStructure
+                            .VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
                     .descriptorCount(1)
                     .stageFlags(VK_SHADER_STAGE_FRAGMENT_BIT);
         }
-        VkDescriptorSetLayoutCreateInfo layoutInfo = VkDescriptorSetLayoutCreateInfo.callocStack(stack)
+        VkDescriptorSetLayoutCreateInfo layoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
                 .pBindings(bindings);
         LongBuffer pLayout = stack.mallocLong(1);
         check(vkCreateDescriptorSetLayout(device(), layoutInfo, null, pLayout), "vkCreateDescriptorSetLayout");
         descriptorSetLayout = pLayout.get(0);
 
-        VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.callocStack(tracing ? 4 : 3, stack);
+        VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(tracing ? 4 : 3, stack);
         poolSizes.get(0).type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(drawDescriptorSets.length * 4);
         poolSizes.get(1).type(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(drawDescriptorSets.length);
         poolSizes.get(2).type(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(drawDescriptorSets.length);
         if (tracing) {
-            poolSizes.get(3).type(0) // VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+            poolSizes.get(3).type(org.lwjgl.vulkan.KHRAccelerationStructure
+                    .VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
                     .descriptorCount(drawDescriptorSets.length);
         }
-        VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.callocStack(stack)
+        VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
                 .pPoolSizes(poolSizes)
                 .maxSets(drawDescriptorSets.length);
@@ -7941,7 +8093,7 @@ final class VkTerrainRenderer {
         check(vkCreateDescriptorPool(device(), poolInfo, null, pPool), "vkCreateDescriptorPool");
         descriptorPool = pPool.get(0);
 
-        VkDescriptorSetAllocateInfo setInfo = VkDescriptorSetAllocateInfo.callocStack(stack)
+        VkDescriptorSetAllocateInfo setInfo = VkDescriptorSetAllocateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
                 .descriptorPool(descriptorPool)
                 .pSetLayouts(stack.mallocLong(drawDescriptorSets.length));
@@ -7977,7 +8129,7 @@ final class VkTerrainRenderer {
      */
     private void createDrawBatches(MemoryStack stack) {
         for (int i = 0; i < drawBatchBuffers.length; i++) {
-            VkBufferCreateInfo info = VkBufferCreateInfo.callocStack(stack)
+            VkBufferCreateInfo info = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(drawBatchBytes)
                     .usage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
@@ -7985,7 +8137,7 @@ final class VkTerrainRenderer {
             LongBuffer pBuffer = stack.mallocLong(1);
             check(vkCreateBuffer(device(), info, null, pBuffer), "vkCreateBuffer(indirect terrain)");
             drawBatchBuffers[i] = pBuffer.get(0);
-            VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+            VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
             vkGetBufferMemoryRequirements(device(), drawBatchBuffers[i], req);
             int hostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             int barType = findMemoryTypeOrNone(stack, req.memoryTypeBits(),
@@ -7993,7 +8145,7 @@ final class VkTerrainRenderer {
             LongBuffer pMemory = stack.mallocLong(1);
             boolean deviceLocal = false;
             if (barType >= 0 && (i == 0 || indirectMemoryIsDeviceLocal)) {
-                VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+                VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                         .allocationSize(req.size())
                         .memoryTypeIndex(barType);
@@ -8006,7 +8158,7 @@ final class VkTerrainRenderer {
                 }
             }
             if (!deviceLocal) {
-                VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+                VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                         .allocationSize(req.size())
                         .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(), hostVisible));
@@ -8059,20 +8211,20 @@ final class VkTerrainRenderer {
         indirectDrawCapacity = target;
         drawCommandOffset = (long) target * DRAW_ORIGIN_BYTES;
         drawBatchBytes = drawCommandOffset + (long) target * DRAW_COMMAND_BYTES;
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             createDrawBatches(stack);
             // Only binding 2 moved. Rewriting it directly also keeps this
             // independent of whether the atlas and lightmap are ready, which
             // updateDescriptors() requires and would otherwise skip — leaving
             // the sets pointing at buffers that were just destroyed.
             VkWriteDescriptorSet.Buffer writes =
-                    VkWriteDescriptorSet.callocStack(drawDescriptorSets.length, stack);
+                    VkWriteDescriptorSet.calloc(drawDescriptorSets.length, stack);
             for (int i = 0; i < drawDescriptorSets.length; i++) {
-                VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.callocStack(1, stack);
+                VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
                 bufferInfo.get(0).buffer(drawBatchBuffers[i]).offset(0).range(drawCommandOffset);
                 writes.get(i)
                         .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                        .dstSet(drawDescriptorSets[i]).dstBinding(2)
+                        .dstSet(drawDescriptorSets[i]).dstBinding(2).descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(bufferInfo);
             }
             vkUpdateDescriptorSets(device(), writes, null);
@@ -8090,12 +8242,12 @@ final class VkTerrainRenderer {
      * case staging would only add a copy to.
      */
     private void createFrameUniforms(MemoryStack stack) {
-        VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.callocStack(stack)
+        VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                 .size(FRAME_UNIFORM_BYTES)
                 .usage(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
                 .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
-        VkMemoryRequirements req = VkMemoryRequirements.callocStack(stack);
+        VkMemoryRequirements req = VkMemoryRequirements.calloc(stack);
         LongBuffer pBuffer = stack.mallocLong(1);
         LongBuffer pMemory = stack.mallocLong(1);
         PointerBuffer ppData = stack.mallocPointer(1);
@@ -8103,7 +8255,7 @@ final class VkTerrainRenderer {
             check(vkCreateBuffer(device(), bufferInfo, null, pBuffer), "vkCreateBuffer(frame uniforms)");
             frameUniformBuffers[i] = pBuffer.get(0);
             vkGetBufferMemoryRequirements(device(), frameUniformBuffers[i], req);
-            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(req.size())
                     .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
@@ -8155,7 +8307,7 @@ final class VkTerrainRenderer {
         // number: a reflection of a sky nobody is looking at is a wrong answer
         // that looks like an effect.
         MemoryUtil.memPutFloat(base + 104, skyGradient);
-        MemoryUtil.memPutFloat(base + 108, 0.0f);
+        MemoryUtil.memPutFloat(base + 108, pathTracingWanted() ? 1.0f : 0.0f);
         for (int i = 0; i < dynamicLightCount * 4; i++) {
             MemoryUtil.memPutFloat(base + 112 + i * 4L, dynamicLights[i]);
         }
@@ -8305,7 +8457,7 @@ final class VkTerrainRenderer {
         MemoryUtil.memPutFloat(base + 1024, cameraOffset[0]);
         MemoryUtil.memPutFloat(base + 1028, cameraOffset[1]);
         MemoryUtil.memPutFloat(base + 1032, cameraOffset[2]);
-        MemoryUtil.memPutFloat(base + 1036, 0.0f);
+        MemoryUtil.memPutFloat(base + 1036, Boolean.getBoolean("vulkanmodnext.heldFlashlight") ? 1.0f : 0.0f);
     }
 
     /**
@@ -8436,6 +8588,7 @@ final class VkTerrainRenderer {
      */
     private boolean tracingWanted() {
         return rayTracing != null
+                && !rayTracing.isBroken()
                 && ctx.isRayQuerySupported()
                 && rayTracing.topLevel(activeFrameSlot) != 0
                 && (sunShadowStrength() > 0.0f || tracedLights() > 0);
@@ -8509,6 +8662,7 @@ final class VkTerrainRenderer {
         showOcclusion = "true".equals(System.getProperty("vulkanmodnext.showOcclusion"));
         showMotion = "true".equals(System.getProperty("vulkanmodnext.showMotion"));
         motionOverWorld = "true".equals(System.getProperty("vulkanmodnext.motionOverWorld"));
+        boolean sceneWasWanted = sceneWanted();
         showReflections = "true".equals(System.getProperty("vulkanmodnext.showReflections"));
         showAccumulation = "true".equals(System.getProperty("vulkanmodnext.showAccumulation"));
         frameThrottled = "true".equals(System.getProperty("vulkanmodnext.frameThrottled"));
@@ -8554,7 +8708,6 @@ final class VkTerrainRenderer {
         // and a set that was never rewritten still holds the block atlas, so
         // the water reflected every texture in the game at once. Two lines in
         // the wrong order, and the symptom named nothing that was near them.
-        boolean sceneWasWanted = sceneWanted();
         waterRefraction = wantedRefraction;
         screenReflections = wantedReflections;
         if (sceneWanted() != sceneWasWanted) {
@@ -8585,7 +8738,7 @@ final class VkTerrainRenderer {
      * taken from the colour of grass.
      */
     private boolean sceneWanted() {
-        return screenReflections > 0.0f || waterRefraction > 0.0f;
+        return screenReflections > 0.0f || waterRefraction > 0.0f || showReflections;
     }
 
     /** How much the water bends what is seen through it; 0 = off. */
@@ -8658,7 +8811,7 @@ final class VkTerrainRenderer {
         // grow levels it was not created with any more than a sampler can be
         // edited. This is the same work a resource pack change does, on a
         // switch nobody flicks twice a second.
-        updateAtlas(atlasGlId);
+        updateAtlas(atlasGlId, true);
         LOGGER.info("Block texture sampling switched to {}: {} of the atlas' {} mip level(s) mirrored",
                 flatBlockColours() ? "one flat colour per face" : "the full atlas",
                 atlasLevels, atlasLevels + atlasBaseLevel);
@@ -8687,13 +8840,13 @@ final class VkTerrainRenderer {
         if (descriptorSet == 0 || atlasImage == 0 || lightmapImage == 0) {
             return;
         }
-        try (MemoryStack stack = push()) {
-            VkDescriptorImageInfo.Buffer atlasInfo = VkDescriptorImageInfo.callocStack(1, stack);
+        try (MemoryStack stack = stackPush()) {
+            VkDescriptorImageInfo.Buffer atlasInfo = VkDescriptorImageInfo.calloc(1, stack);
             atlasInfo.get(0)
                     .sampler(atlasSampler)
                     .imageView(atlasView)
                     .imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            VkDescriptorImageInfo.Buffer lightmapInfo = VkDescriptorImageInfo.callocStack(1, stack);
+            VkDescriptorImageInfo.Buffer lightmapInfo = VkDescriptorImageInfo.calloc(1, stack);
             lightmapInfo.get(0)
                     .sampler(lightmapSampler)
                     .imageView(lightmapView)
@@ -8702,13 +8855,15 @@ final class VkTerrainRenderer {
             // Only the translucent set is shown the scene. The sets are laid
             // out one per layer per frame in flight, so which one that is falls
             // straight out of the index — no separate layout, no second pool.
-            VkDescriptorImageInfo.Buffer sceneColorInfo = VkDescriptorImageInfo.callocStack(1, stack);
+            VkDescriptorImageInfo.Buffer sceneColorInfo = VkDescriptorImageInfo.calloc(1, stack);
             boolean sceneReady = colorView != 0 && depthView != 0 && sceneWanted();
             sceneColorInfo.get(0)
                     .sampler(sceneColorSampler)
                     .imageView(sceneReady ? colorView : atlasView)
-                    .imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            VkDescriptorImageInfo.Buffer sceneDepthInfo = VkDescriptorImageInfo.callocStack(1, stack);
+                    .imageLayout(sceneReady
+                            ? sharedLayout()
+                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            VkDescriptorImageInfo.Buffer sceneDepthInfo = VkDescriptorImageInfo.calloc(1, stack);
             sceneDepthInfo.get(0)
                     .sampler(sceneSampler)
                     .imageView(sceneReady ? depthView : atlasView)
@@ -8716,13 +8871,13 @@ final class VkTerrainRenderer {
                             ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                             : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-            VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.callocStack(drawDescriptorSets.length * 6, stack);
+            VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(drawDescriptorSets.length * 6, stack);
             for (int i = 0; i < drawDescriptorSets.length; i++) {
-                VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.callocStack(1, stack);
+                VkDescriptorBufferInfo.Buffer bufferInfo = VkDescriptorBufferInfo.calloc(1, stack);
                 bufferInfo.get(0).buffer(drawBatchBuffers[i]).offset(0).range(drawCommandOffset);
                 // Three sets per frame in flight, one per layer, and they all
                 // read the same frame constants.
-                VkDescriptorBufferInfo.Buffer frameInfo = VkDescriptorBufferInfo.callocStack(1, stack);
+                VkDescriptorBufferInfo.Buffer frameInfo = VkDescriptorBufferInfo.calloc(1, stack);
                 frameInfo.get(0).buffer(frameUniformBuffers[i / BATCHES_PER_FRAME]).offset(0).range(FRAME_UNIFORM_BYTES);
                 // Only while the effect is actually on. With it off these two
                 // point at the atlas like every other pass, which puts the
@@ -8735,28 +8890,28 @@ final class VkTerrainRenderer {
                 int write = i * 6;
                 writes.get(write)
                         .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                        .dstSet(drawDescriptorSets[i]).dstBinding(0)
+                        .dstSet(drawDescriptorSets[i]).dstBinding(0).descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo(atlasInfo);
                 writes.get(write + 1)
                         .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                        .dstSet(drawDescriptorSets[i]).dstBinding(1)
+                        .dstSet(drawDescriptorSets[i]).dstBinding(1).descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo(lightmapInfo);
                 writes.get(write + 2)
                         .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                        .dstSet(drawDescriptorSets[i]).dstBinding(2)
+                        .dstSet(drawDescriptorSets[i]).dstBinding(2).descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(bufferInfo);
                 writes.get(write + 3)
                         .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                        .dstSet(drawDescriptorSets[i]).dstBinding(3)
+                        .dstSet(drawDescriptorSets[i]).dstBinding(3).descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo(frameInfo);
                 writes.get(write + 4)
                         .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                        .dstSet(drawDescriptorSets[i]).dstBinding(4)
+                        .dstSet(drawDescriptorSets[i]).dstBinding(4).descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                         .pImageInfo(waterSet ? sceneColorInfo : atlasInfo);
                 writes.get(write + 5)
                         .sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
-                        .dstSet(drawDescriptorSets[i]).dstBinding(5)
+                        .dstSet(drawDescriptorSets[i]).dstBinding(5).descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                         .pImageInfo(waterSet ? sceneDepthInfo : atlasInfo);
             }
@@ -8823,7 +8978,7 @@ final class VkTerrainRenderer {
         int usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         org.lwjgl.vulkan.VkImageFormatProperties props =
-                org.lwjgl.vulkan.VkImageFormatProperties.callocStack(stack);
+                org.lwjgl.vulkan.VkImageFormatProperties.calloc(stack);
         int result = vkGetPhysicalDeviceImageFormatProperties(ctx.getPhysicalDevice(), wanted,
                 VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, props);
         if (result != VK_SUCCESS) {
@@ -8837,7 +8992,7 @@ final class VkTerrainRenderer {
     }
 
     private void createRenderPass(MemoryStack stack) {
-        VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.callocStack(2, stack);
+        VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(2, stack);
         attachments.get(0)
                 .format(colourFormat)
                 .samples(VK_SAMPLE_COUNT_1_BIT)
@@ -8857,12 +9012,12 @@ final class VkTerrainRenderer {
                 .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED)
                 .finalLayout(sharedDepthLayout());
 
-        VkAttachmentReference.Buffer colorRef = VkAttachmentReference.callocStack(1, stack);
+        VkAttachmentReference.Buffer colorRef = VkAttachmentReference.calloc(1, stack);
         colorRef.get(0).attachment(0).layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        VkAttachmentReference depthRef = VkAttachmentReference.callocStack(stack)
+        VkAttachmentReference depthRef = VkAttachmentReference.calloc(stack)
                 .attachment(1).layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
-        VkSubpassDescription.Buffer subpass = VkSubpassDescription.callocStack(1, stack);
+        VkSubpassDescription.Buffer subpass = VkSubpassDescription.calloc(1, stack);
         subpass.get(0)
                 .pipelineBindPoint(VK_PIPELINE_BIND_POINT_GRAPHICS)
                 .colorAttachmentCount(1)
@@ -8873,7 +9028,7 @@ final class VkTerrainRenderer {
         // wait. The implicit dependency starts at the top of the pipe, which
         // the wait does not cover, so without this the images could be
         // repacked while OpenGL is still reading the last frame out of them.
-        VkSubpassDependency.Buffer dependency = VkSubpassDependency.callocStack(1, stack);
+        VkSubpassDependency.Buffer dependency = VkSubpassDependency.calloc(1, stack);
         dependency.get(0)
                 .srcSubpass(VK_SUBPASS_EXTERNAL)
                 .dstSubpass(0)
@@ -8885,7 +9040,7 @@ final class VkTerrainRenderer {
                 .dstAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                         | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
-        VkRenderPassCreateInfo rpInfo = VkRenderPassCreateInfo.callocStack(stack)
+        VkRenderPassCreateInfo rpInfo = VkRenderPassCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)
                 .pAttachments(attachments)
                 .pSubpasses(subpass)
@@ -8911,7 +9066,10 @@ final class VkTerrainRenderer {
      * on using that image for rain, clouds and the hand.
      */
     private void createTranslucentRenderPass(MemoryStack stack) {
-        VkAttachmentDescription.Buffer creatureAtt = VkAttachmentDescription.callocStack(3, stack);
+        // Pass 1 (creatureRenderPass): writes translucentImage, depthImage (RW),
+        // and colorImage (overwriting underlying terrain color/alpha so submerged
+        // entities and post-pass occlusion never bleed plants through skins).
+        VkAttachmentDescription.Buffer creatureAtt = VkAttachmentDescription.calloc(3, stack);
         creatureAtt.get(0)
                 .format(colourFormat)
                 .samples(VK_SAMPLE_COUNT_1_BIT)
@@ -8940,20 +9098,20 @@ final class VkTerrainRenderer {
                 .initialLayout(sharedLayout())
                 .finalLayout(sharedLayout());
 
-        VkAttachmentReference.Buffer creatureColors = VkAttachmentReference.callocStack(2, stack);
+        VkAttachmentReference.Buffer creatureColors = VkAttachmentReference.calloc(2, stack);
         creatureColors.get(0).attachment(0).layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         creatureColors.get(1).attachment(2).layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        VkAttachmentReference creatureDepth = VkAttachmentReference.callocStack(stack)
+        VkAttachmentReference creatureDepth = VkAttachmentReference.calloc(stack)
                 .attachment(1).layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
-        VkSubpassDescription.Buffer creatureSubpass = VkSubpassDescription.callocStack(1, stack);
+        VkSubpassDescription.Buffer creatureSubpass = VkSubpassDescription.calloc(1, stack);
         creatureSubpass.get(0)
                 .pipelineBindPoint(VK_PIPELINE_BIND_POINT_GRAPHICS)
                 .colorAttachmentCount(2)
                 .pColorAttachments(creatureColors)
                 .pDepthStencilAttachment(creatureDepth);
 
-        VkSubpassDependency.Buffer creatureDeps = VkSubpassDependency.callocStack(2, stack);
+        VkSubpassDependency.Buffer creatureDeps = VkSubpassDependency.calloc(2, stack);
         creatureDeps.get(0)
                 .srcSubpass(VK_SUBPASS_EXTERNAL)
                 .dstSubpass(0)
@@ -8982,7 +9140,7 @@ final class VkTerrainRenderer {
                         | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
                         | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
-        VkRenderPassCreateInfo creatureRp = VkRenderPassCreateInfo.callocStack(stack)
+        VkRenderPassCreateInfo creatureRp = VkRenderPassCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)
                 .pAttachments(creatureAtt)
                 .pSubpasses(creatureSubpass)
@@ -8992,7 +9150,9 @@ final class VkTerrainRenderer {
                 "vkCreateRenderPass(creature)");
         creatureRenderPass = pRenderPass.get(0);
 
-        VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.callocStack(2, stack);
+        // Pass 2 (translucentRenderPass): particles, weather and translucent water/glass
+        // blend over translucentImage while sampling colorImage and depthImage read-only.
+        VkAttachmentDescription.Buffer attachments = VkAttachmentDescription.calloc(2, stack);
         attachments.get(0)
                 .format(colourFormat)
                 .samples(VK_SAMPLE_COUNT_1_BIT)
@@ -9012,19 +9172,19 @@ final class VkTerrainRenderer {
                 .initialLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
                 .finalLayout(sharedDepthLayout());
 
-        VkAttachmentReference.Buffer colorRef = VkAttachmentReference.callocStack(1, stack);
+        VkAttachmentReference.Buffer colorRef = VkAttachmentReference.calloc(1, stack);
         colorRef.get(0).attachment(0).layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        VkAttachmentReference depthRef = VkAttachmentReference.callocStack(stack)
+        VkAttachmentReference depthRef = VkAttachmentReference.calloc(stack)
                 .attachment(1).layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 
-        VkSubpassDescription.Buffer subpasses = VkSubpassDescription.callocStack(1, stack);
+        VkSubpassDescription.Buffer subpasses = VkSubpassDescription.calloc(1, stack);
         subpasses.get(0)
                 .pipelineBindPoint(VK_PIPELINE_BIND_POINT_GRAPHICS)
                 .colorAttachmentCount(1)
                 .pColorAttachments(colorRef)
                 .pDepthStencilAttachment(depthRef);
 
-        VkSubpassDependency.Buffer dependency = VkSubpassDependency.callocStack(1, stack);
+        VkSubpassDependency.Buffer dependency = VkSubpassDependency.calloc(1, stack);
         dependency.get(0)
                 .srcSubpass(VK_SUBPASS_EXTERNAL)
                 .dstSubpass(0)
@@ -9040,7 +9200,7 @@ final class VkTerrainRenderer {
                         | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
                         | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
-        VkRenderPassCreateInfo rpInfo = VkRenderPassCreateInfo.callocStack(stack)
+        VkRenderPassCreateInfo rpInfo = VkRenderPassCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)
                 .pAttachments(attachments)
                 .pSubpasses(subpasses)
@@ -9090,7 +9250,7 @@ final class VkTerrainRenderer {
         // enough that the vertex shader is built twice, because a shader's
         // declared inputs have to match the attributes the pipeline supplies.
         boolean packed = VertexLayout.isCompact();
-        VkVertexInputBindingDescription.Buffer binding = VkVertexInputBindingDescription.callocStack(2, stack);
+        VkVertexInputBindingDescription.Buffer binding = VkVertexInputBindingDescription.calloc(2, stack);
         binding.get(0).binding(0).stride(VertexLayout.stride()).inputRate(VK_VERTEX_INPUT_RATE_VERTEX);
         // One byte per vertex, in a buffer of its own, because there is nowhere
         // in the vertex to put it — vanilla's is mirrored unchanged and the
@@ -9099,7 +9259,7 @@ final class VkTerrainRenderer {
         // same per-chunk number already lands on the right materials.
         binding.get(1).binding(1).stride(1).inputRate(VK_VERTEX_INPUT_RATE_VERTEX);
         VkVertexInputAttributeDescription.Buffer attrs =
-                VkVertexInputAttributeDescription.callocStack(packed ? 4 : 5, stack);
+                VkVertexInputAttributeDescription.calloc(packed ? 4 : 5, stack);
         if (packed) {
             // Position and both light values in one fetch. Signed integers
             // rather than a normalised float: the fourth component is two
@@ -9115,16 +9275,16 @@ final class VkTerrainRenderer {
             attrs.get(3).location(3).binding(0).format(VK_FORMAT_R16G16_SSCALED).offset(24);
             attrs.get(4).location(4).binding(1).format(VK_FORMAT_R8_UINT).offset(0);
         }
-        VkPipelineVertexInputStateCreateInfo vertexInput = VkPipelineVertexInputStateCreateInfo.callocStack(stack)
+        VkPipelineVertexInputStateCreateInfo vertexInput = VkPipelineVertexInputStateCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)
                 .pVertexBindingDescriptions(binding)
                 .pVertexAttributeDescriptions(attrs);
 
-        VkPipelineInputAssemblyStateCreateInfo inputAssembly = VkPipelineInputAssemblyStateCreateInfo.callocStack(stack)
+        VkPipelineInputAssemblyStateCreateInfo inputAssembly = VkPipelineInputAssemblyStateCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO)
                 .topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
-        VkPipelineViewportStateCreateInfo viewportState = VkPipelineViewportStateCreateInfo.callocStack(stack)
+        VkPipelineViewportStateCreateInfo viewportState = VkPipelineViewportStateCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO)
                 .viewportCount(1)
                 .scissorCount(1);
@@ -9133,24 +9293,24 @@ final class VkTerrainRenderer {
         // image is vertically flipped relative to GL, which mirrors winding:
         // front faces arrive clockwise. -Dvulkanmodnext.cull=false to disable.
         boolean cull = !"false".equals(System.getProperty("vulkanmodnext.cull"));
-        VkPipelineRasterizationStateCreateInfo raster = VkPipelineRasterizationStateCreateInfo.callocStack(stack)
+        VkPipelineRasterizationStateCreateInfo raster = VkPipelineRasterizationStateCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO)
                 .polygonMode(VK_POLYGON_MODE_FILL)
                 .cullMode(cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE)
                 .frontFace(VK_FRONT_FACE_CLOCKWISE)
                 .lineWidth(1.0f);
-        VkPipelineMultisampleStateCreateInfo multisample = VkPipelineMultisampleStateCreateInfo.callocStack(stack)
+        VkPipelineMultisampleStateCreateInfo multisample = VkPipelineMultisampleStateCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO)
                 .rasterizationSamples(VK_SAMPLE_COUNT_1_BIT);
 
         // Depth and blend state are per pipeline, so they are built inside the
         // loop below rather than shared the way the rest of the state is.
 
-        VkPipelineDynamicStateCreateInfo dynamic = VkPipelineDynamicStateCreateInfo.callocStack(stack)
+        VkPipelineDynamicStateCreateInfo dynamic = VkPipelineDynamicStateCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO)
                 .pDynamicStates(stack.ints(VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR));
 
-        VkPushConstantRange.Buffer pushRange = VkPushConstantRange.callocStack(1, stack);
+        VkPushConstantRange.Buffer pushRange = VkPushConstantRange.calloc(1, stack);
         pushRange.get(0)
                 .stageFlags(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
                 .offset(0)
@@ -9160,7 +9320,7 @@ final class VkTerrainRenderer {
                 // guarantees, which left nothing to grow into.
                 .size(16);
         if (pipelineLayout == 0) {
-            VkPipelineLayoutCreateInfo layoutInfo = VkPipelineLayoutCreateInfo.callocStack(stack)
+            VkPipelineLayoutCreateInfo layoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
                     .pSetLayouts(stack.longs(descriptorSetLayout))
                     .pPushConstantRanges(pushRange);
@@ -9172,29 +9332,29 @@ final class VkTerrainRenderer {
 
         // ALPHA_TEST (constant_id 0) off for SOLID, on for the CUTOUT layers.
         // Booleans travel as a 32-bit value, like VkBool32.
-        VkSpecializationMapEntry.Buffer specEntry = VkSpecializationMapEntry.callocStack(2, stack);
+        VkSpecializationMapEntry.Buffer specEntry = VkSpecializationMapEntry.calloc(2, stack);
         specEntry.get(0).constantID(0).offset(0).size(4);
         specEntry.get(1).constantID(1).offset(4).size(4);
 
         VkGraphicsPipelineCreateInfo.Buffer pipelineInfo =
-                VkGraphicsPipelineCreateInfo.callocStack(TERRAIN_PIPELINES.length, stack);
+                VkGraphicsPipelineCreateInfo.calloc(TERRAIN_PIPELINES.length, stack);
         for (int variant = 0; variant < TERRAIN_PIPELINES.length; variant++) {
             TerrainPipeline spec = TERRAIN_PIPELINES[variant];
-            VkSpecializationInfo specInfo = VkSpecializationInfo.callocStack(stack)
+            VkSpecializationInfo specInfo = VkSpecializationInfo.calloc(stack)
                     .pMapEntries(specEntry)
                     .pData(stack.bytes(
                             (byte) (spec.alphaTest ? 1 : 0), (byte) 0, (byte) 0, (byte) 0,
                             (byte) (spec.blend ? 1 : 0), (byte) 0, (byte) 0, (byte) 0));
 
             VkPipelineDepthStencilStateCreateInfo depthState =
-                    VkPipelineDepthStencilStateCreateInfo.callocStack(stack)
+                    VkPipelineDepthStencilStateCreateInfo.calloc(stack)
                             .sType(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO)
                             .depthTestEnable(true)
                             .depthWriteEnable(spec.depthWrite)
                             .depthCompareOp(VK_COMPARE_OP_LESS_OR_EQUAL);
 
             VkPipelineColorBlendAttachmentState.Buffer blendAttachment =
-                    VkPipelineColorBlendAttachmentState.callocStack(1, stack);
+                    VkPipelineColorBlendAttachmentState.calloc(1, stack);
             blendAttachment.get(0)
                     .blendEnable(spec.blend)
                     .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
@@ -9218,12 +9378,12 @@ final class VkTerrainRenderer {
                         .dstAlphaBlendFactor(VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
                         .alphaBlendOp(VK_BLEND_OP_ADD);
             }
-            VkPipelineColorBlendStateCreateInfo blend = VkPipelineColorBlendStateCreateInfo.callocStack(stack)
+            VkPipelineColorBlendStateCreateInfo blend = VkPipelineColorBlendStateCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO)
                     .pAttachments(blendAttachment);
 
             VkPipelineShaderStageCreateInfo.Buffer variantStages =
-                    VkPipelineShaderStageCreateInfo.callocStack(2, stack);
+                    VkPipelineShaderStageCreateInfo.calloc(2, stack);
             variantStages.get(0)
                     .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
                     .stage(VK_SHADER_STAGE_VERTEX_BIT).module(vertModule).pName(entryPoint);
@@ -9278,7 +9438,7 @@ final class VkTerrainRenderer {
      * anyway, and cost no extra transfer between the two APIs at all.
      */
     private void createSpriteResources(MemoryStack stack) {
-        VkSamplerCreateInfo samplerInfo = VkSamplerCreateInfo.callocStack(stack)
+        VkSamplerCreateInfo samplerInfo = VkSamplerCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)
                 .magFilter(VK_FILTER_NEAREST).minFilter(VK_FILTER_NEAREST)
                 .mipmapMode(VK_SAMPLER_MIPMAP_MODE_NEAREST).maxLod(0.0f)
@@ -9291,12 +9451,12 @@ final class VkTerrainRenderer {
         check(vkCreateSampler(device(), samplerInfo, null, pSampler), "vkCreateSampler(sprite)");
         spriteSampler = pSampler.get(0);
 
-        VkDescriptorSetLayoutBinding.Buffer binding = VkDescriptorSetLayoutBinding.callocStack(1, stack);
+        VkDescriptorSetLayoutBinding.Buffer binding = VkDescriptorSetLayoutBinding.calloc(1, stack);
         binding.get(0).binding(0)
                 .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                 .descriptorCount(1)
                 .stageFlags(VK_SHADER_STAGE_FRAGMENT_BIT);
-        VkDescriptorSetLayoutCreateInfo layoutInfo = VkDescriptorSetLayoutCreateInfo.callocStack(stack)
+        VkDescriptorSetLayoutCreateInfo layoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
                 .pBindings(binding);
         LongBuffer pLayout = stack.mallocLong(1);
@@ -9304,9 +9464,9 @@ final class VkTerrainRenderer {
                 "vkCreateDescriptorSetLayout(sprite)");
         spriteSetLayout = pLayout.get(0);
 
-        VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.callocStack(1, stack);
+        VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(1, stack);
         poolSizes.get(0).type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(SPRITE_SLOTS);
-        VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.callocStack(stack)
+        VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
                 .pPoolSizes(poolSizes)
                 .maxSets(SPRITE_SLOTS);
@@ -9314,7 +9474,7 @@ final class VkTerrainRenderer {
         check(vkCreateDescriptorPool(device(), poolInfo, null, pPool), "vkCreateDescriptorPool(sprite)");
         spriteDescriptorPool = pPool.get(0);
 
-        VkDescriptorSetAllocateInfo setInfo = VkDescriptorSetAllocateInfo.callocStack(stack)
+        VkDescriptorSetAllocateInfo setInfo = VkDescriptorSetAllocateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
                 .descriptorPool(spriteDescriptorPool)
                 .pSetLayouts(stack.mallocLong(SPRITE_SLOTS));
@@ -9333,41 +9493,41 @@ final class VkTerrainRenderer {
         ByteBuffer entryPoint = stack.UTF8("main");
 
         VkVertexInputBindingDescription.Buffer vertexBinding =
-                VkVertexInputBindingDescription.callocStack(1, stack);
+                VkVertexInputBindingDescription.calloc(1, stack);
         vertexBinding.get(0).binding(0).stride(SPRITE_VERTEX_STRIDE)
                 .inputRate(VK_VERTEX_INPUT_RATE_VERTEX);
         VkVertexInputAttributeDescription.Buffer attrs =
-                VkVertexInputAttributeDescription.callocStack(4, stack);
+                VkVertexInputAttributeDescription.calloc(4, stack);
         attrs.get(0).location(0).binding(0).format(VK_FORMAT_R32G32B32_SFLOAT).offset(0);
         attrs.get(1).location(1).binding(0).format(VK_FORMAT_R32G32_SFLOAT).offset(12);
         attrs.get(2).location(2).binding(0).format(VK_FORMAT_R8G8B8A8_UNORM).offset(20);
         attrs.get(3).location(3).binding(0).format(VK_FORMAT_R16G16_SSCALED).offset(24);
         VkPipelineVertexInputStateCreateInfo vertexInput =
-                VkPipelineVertexInputStateCreateInfo.callocStack(stack)
+                VkPipelineVertexInputStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)
                         .pVertexBindingDescriptions(vertexBinding)
                         .pVertexAttributeDescriptions(attrs);
 
         VkPipelineInputAssemblyStateCreateInfo inputAssembly =
-                VkPipelineInputAssemblyStateCreateInfo.callocStack(stack)
+                VkPipelineInputAssemblyStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO)
                         .topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         VkPipelineViewportStateCreateInfo viewportState =
-                VkPipelineViewportStateCreateInfo.callocStack(stack)
+                VkPipelineViewportStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO)
                         .viewportCount(1).scissorCount(1);
         // No culling, and vanilla agrees: a particle is a quad turned to face
         // the camera and weather turns culling off by hand. Which way round
         // either of them comes out is not a fact anyone maintains.
         VkPipelineRasterizationStateCreateInfo raster =
-                VkPipelineRasterizationStateCreateInfo.callocStack(stack)
+                VkPipelineRasterizationStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO)
                         .polygonMode(VK_POLYGON_MODE_FILL)
                         .cullMode(VK_CULL_MODE_NONE)
                         .frontFace(VK_FRONT_FACE_CLOCKWISE)
                         .lineWidth(1.0f);
         VkPipelineMultisampleStateCreateInfo multisample =
-                VkPipelineMultisampleStateCreateInfo.callocStack(stack)
+                VkPipelineMultisampleStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO)
                         .rasterizationSamples(VK_SAMPLE_COUNT_1_BIT);
         // Tested, never written. The depth in this pass is the game's own,
@@ -9377,13 +9537,13 @@ final class VkTerrainRenderer {
         // one of its six queues; what would be lost by writing is the depth the
         // game goes on drawing entities against.
         VkPipelineDepthStencilStateCreateInfo depthState =
-                VkPipelineDepthStencilStateCreateInfo.callocStack(stack)
+                VkPipelineDepthStencilStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO)
                         .depthTestEnable(true)
                         .depthWriteEnable(false)
                         .depthCompareOp(VK_COMPARE_OP_LESS_OR_EQUAL);
         VkPipelineColorBlendAttachmentState.Buffer blendAttachment =
-                VkPipelineColorBlendAttachmentState.callocStack(1, stack);
+                VkPipelineColorBlendAttachmentState.calloc(1, stack);
         blendAttachment.get(0)
                 .blendEnable(true)
                 .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
@@ -9394,14 +9554,14 @@ final class VkTerrainRenderer {
                 .srcAlphaBlendFactor(VK_BLEND_FACTOR_ONE)
                 .dstAlphaBlendFactor(VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
                 .alphaBlendOp(VK_BLEND_OP_ADD);
-        VkPipelineColorBlendStateCreateInfo blend = VkPipelineColorBlendStateCreateInfo.callocStack(stack)
+        VkPipelineColorBlendStateCreateInfo blend = VkPipelineColorBlendStateCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO)
                 .pAttachments(blendAttachment);
-        VkPipelineDynamicStateCreateInfo dynamic = VkPipelineDynamicStateCreateInfo.callocStack(stack)
+        VkPipelineDynamicStateCreateInfo dynamic = VkPipelineDynamicStateCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO)
                 .pDynamicStates(stack.ints(VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR));
 
-        VkPushConstantRange.Buffer pushRange = VkPushConstantRange.callocStack(1, stack);
+        VkPushConstantRange.Buffer pushRange = VkPushConstantRange.calloc(1, stack);
         pushRange.get(0)
                 .stageFlags(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
                 // Three vec4: the per-batch parameters, where the sun is, and
@@ -9412,7 +9572,7 @@ final class VkTerrainRenderer {
                 // written out twice is a layout with two authors. It went wrong
                 // that way once already.
                 .offset(0).size(48);
-        VkPipelineLayoutCreateInfo pipelineLayoutInfo = VkPipelineLayoutCreateInfo.callocStack(stack)
+        VkPipelineLayoutCreateInfo pipelineLayoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
                 .pSetLayouts(stack.longs(descriptorSetLayout, spriteSetLayout))
                 .pPushConstantRanges(pushRange);
@@ -9422,7 +9582,7 @@ final class VkTerrainRenderer {
         spritePipelineLayout = pPipelineLayout.get(0);
 
         VkPipelineShaderStageCreateInfo.Buffer stages =
-                VkPipelineShaderStageCreateInfo.callocStack(2, stack);
+                VkPipelineShaderStageCreateInfo.calloc(2, stack);
         stages.get(0)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
                 .stage(VK_SHADER_STAGE_VERTEX_BIT).module(vertModule).pName(entryPoint);
@@ -9430,7 +9590,7 @@ final class VkTerrainRenderer {
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
                 .stage(VK_SHADER_STAGE_FRAGMENT_BIT).module(fragModule).pName(entryPoint);
         VkGraphicsPipelineCreateInfo.Buffer pipelineInfo =
-                VkGraphicsPipelineCreateInfo.callocStack(1, stack);
+                VkGraphicsPipelineCreateInfo.calloc(1, stack);
         pipelineInfo.get(0)
                 .sType(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO)
                 .pStages(stages)
@@ -9479,13 +9639,13 @@ final class VkTerrainRenderer {
         // optimisation, it would be a new rule the models were never written
         // to.
         VkPipelineDepthStencilStateCreateInfo creatureDepth =
-                VkPipelineDepthStencilStateCreateInfo.callocStack(stack)
+                VkPipelineDepthStencilStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO)
                         .depthTestEnable(true)
                         .depthWriteEnable(true)
                         .depthCompareOp(VK_COMPARE_OP_LESS_OR_EQUAL);
         VkPipelineShaderStageCreateInfo.Buffer creatureStages =
-                VkPipelineShaderStageCreateInfo.callocStack(2, stack);
+                VkPipelineShaderStageCreateInfo.calloc(2, stack);
         creatureStages.get(0)
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
                 .stage(VK_SHADER_STAGE_VERTEX_BIT).module(vertModule).pName(entryPoint);
@@ -9493,7 +9653,7 @@ final class VkTerrainRenderer {
                 .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
                 .stage(VK_SHADER_STAGE_FRAGMENT_BIT).module(fragCreatureModule).pName(entryPoint);
         VkPipelineColorBlendAttachmentState.Buffer creatureBlendAtt =
-                VkPipelineColorBlendAttachmentState.callocStack(2, stack);
+                VkPipelineColorBlendAttachmentState.calloc(2, stack);
         creatureBlendAtt.get(0)
                 .blendEnable(false)
                 .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
@@ -9503,7 +9663,7 @@ final class VkTerrainRenderer {
                 .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
                         | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
         VkPipelineColorBlendStateCreateInfo creatureBlend =
-                VkPipelineColorBlendStateCreateInfo.callocStack(stack)
+                VkPipelineColorBlendStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO)
                         .pAttachments(creatureBlendAtt);
         pipelineInfo.get(0)
@@ -9533,7 +9693,7 @@ final class VkTerrainRenderer {
                 .dstAlphaBlendFactor(VK_BLEND_FACTOR_ONE)
                 .alphaBlendOp(VK_BLEND_OP_ADD);
         VkPipelineDepthStencilStateCreateInfo glintDepth =
-                VkPipelineDepthStencilStateCreateInfo.callocStack(stack)
+                VkPipelineDepthStencilStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO)
                         .depthTestEnable(true)
                         .depthWriteEnable(false)
@@ -9864,7 +10024,9 @@ final class VkTerrainRenderer {
                         // light that landed somewhere else, so that is what is
                         // added — the source keeps the look it earned.
                         + "    float self = texture2D(uScene, uv).a;\n"
-                        + "    gl_FragColor = vec4(glow * uStrength * 1.8 * (1.0 - self), 0.0);\n"
+                        + "    vec3 bloomVal = glow * uStrength * 1.35;\n"
+                        + "    bloomVal = bloomVal / (1.0 + bloomVal * 0.75);\n"
+                        + "    gl_FragColor = vec4(bloomVal * (1.0 - self), 0.0);\n"
                         + "}\n");
         GL20C.glUseProgram(bloomAddProgram);
         GL20C.glUniform1i(GL20C.glGetUniformLocation(bloomAddProgram, "uScene"), 1);
@@ -10074,7 +10236,7 @@ final class VkTerrainRenderer {
         destroyTargets();
         width = fbWidth;
         height = fbHeight;
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             long[] colorOut = new long[4];
             createExportedTarget(stack, colourFormat,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
@@ -10124,7 +10286,7 @@ final class VkTerrainRenderer {
             glTranslucentMemoryObject = importMemoryToGL(stack, translucentMemory, translucentOut[3]);
             glTranslucentTexture = createGlTexture(glTranslucentMemoryObject, glColourFormat);
 
-            VkFramebufferCreateInfo fbInfo = VkFramebufferCreateInfo.callocStack(stack)
+            VkFramebufferCreateInfo fbInfo = VkFramebufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO)
                     .renderPass(renderPass)
                     .pAttachments(stack.longs(colorView, depthView))
@@ -10165,7 +10327,7 @@ final class VkTerrainRenderer {
             // sixteen-bit target is eight, and a buffer sized for the old one
             // is a copy that writes past its end.
             int readbackSize = width * READBACK_ROWS * colourBytesPerPixel();
-            VkBufferCreateInfo rbInfo = VkBufferCreateInfo.callocStack(stack)
+            VkBufferCreateInfo rbInfo = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(readbackSize)
                     .usage(VK_BUFFER_USAGE_TRANSFER_DST_BIT)
@@ -10173,9 +10335,9 @@ final class VkTerrainRenderer {
             LongBuffer pRb = stack.mallocLong(1);
             check(vkCreateBuffer(device(), rbInfo, null, pRb), "vkCreateBuffer(readback)");
             readbackBuffer = pRb.get(0);
-            VkMemoryRequirements rbReq = VkMemoryRequirements.mallocStack(stack);
+            VkMemoryRequirements rbReq = VkMemoryRequirements.malloc(stack);
             vkGetBufferMemoryRequirements(device(), readbackBuffer, rbReq);
-            VkMemoryAllocateInfo rbAlloc = VkMemoryAllocateInfo.callocStack(stack)
+            VkMemoryAllocateInfo rbAlloc = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(rbReq.size())
                     .memoryTypeIndex(findMemoryType(stack, rbReq.memoryTypeBits(),
@@ -10218,7 +10380,7 @@ final class VkTerrainRenderer {
         if (!depthBlitAllowed()) {
             return depthFormat = VK_FORMAT_D32_SFLOAT;
         }
-        VkFormatProperties props = VkFormatProperties.mallocStack(stack);
+        VkFormatProperties props = VkFormatProperties.malloc(stack);
         vkGetPhysicalDeviceFormatProperties(ctx.getPhysicalDevice(),
                 VK_FORMAT_X8_D24_UNORM_PACK32, props);
         int needed = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
@@ -10340,7 +10502,7 @@ final class VkTerrainRenderer {
         int drawFbo = 0;
         boolean pushed = false;
 
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             java.nio.ByteBuffer pixel = stack.calloc(16);
 
             org.lwjgl.opengl.GL11.glPushAttrib(org.lwjgl.opengl.GL11.GL_ENABLE_BIT
@@ -10668,10 +10830,10 @@ final class VkTerrainRenderer {
 
     /** out: image, memory, view, allocationSize */
     private void createExportedTarget(MemoryStack stack, int format, int usage, int aspect, long[] out) {
-        VkExternalMemoryImageCreateInfo external = VkExternalMemoryImageCreateInfo.callocStack(stack)
+        VkExternalMemoryImageCreateInfo external = VkExternalMemoryImageCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO)
                 .handleTypes(Interop.MEMORY_HANDLE_TYPE);
-        VkImageCreateInfo imageInfo = VkImageCreateInfo.callocStack(stack)
+        VkImageCreateInfo imageInfo = VkImageCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
                 .pNext(external.address())
                 .imageType(VK_IMAGE_TYPE_2D)
@@ -10688,16 +10850,16 @@ final class VkTerrainRenderer {
         check(vkCreateImage(device(), imageInfo, null, pImage), "vkCreateImage(target)");
         long image = pImage.get(0);
 
-        VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+        VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
         vkGetImageMemoryRequirements(device(), image, req);
-        VkMemoryDedicatedAllocateInfo dedicated = VkMemoryDedicatedAllocateInfo.callocStack(stack)
+        VkMemoryDedicatedAllocateInfo dedicated = VkMemoryDedicatedAllocateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
                 .image(image);
-        VkExportMemoryAllocateInfo export = VkExportMemoryAllocateInfo.callocStack(stack)
+        VkExportMemoryAllocateInfo export = VkExportMemoryAllocateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
                 .pNext(dedicated.address())
                 .handleTypes(Interop.MEMORY_HANDLE_TYPE);
-        VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+        VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                 .pNext(Interop.appendWin32MemoryRights(stack, export.address()))
                 .allocationSize(req.size())
@@ -10707,7 +10869,7 @@ final class VkTerrainRenderer {
         long memory = pMemory.get(0);
         check(vkBindImageMemory(device(), image, memory, 0), "vkBindImageMemory(target)");
 
-        VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.callocStack(stack)
+        VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO)
                 .image(image)
                 .viewType(VK_IMAGE_VIEW_TYPE_2D)
@@ -10796,9 +10958,9 @@ final class VkTerrainRenderer {
             vkDestroyBuffer(device(), quadIndexBuffer, null);
             vkFreeMemory(device(), quadIndexMemory, null);
         }
-        try (MemoryStack stack = push()) {
+        try (MemoryStack stack = stackPush()) {
             long byteSize = quads * 6L * 4L;
-            VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.callocStack(stack)
+            VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(byteSize)
                     // The same indices an acceleration structure is built from,
@@ -10806,24 +10968,26 @@ final class VkTerrainRenderer {
                     // flag for that can only be asked for at creation.
                     .usage(VK_BUFFER_USAGE_INDEX_BUFFER_BIT
                             | (ctx.isRayTracingEnabled()
-                            ? 0 // the 1.2 and KHR bits, when reachable
+                            ? org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                            | org.lwjgl.vulkan.KHRAccelerationStructure
+                                    .VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
                             : 0))
                     .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
             LongBuffer pBuffer = stack.mallocLong(1);
             check(vkCreateBuffer(device(), bufferInfo, null, pBuffer), "vkCreateBuffer(quad index)");
             quadIndexBuffer = pBuffer.get(0);
 
-            VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+            VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
             vkGetBufferMemoryRequirements(device(), quadIndexBuffer, req);
-            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(req.size())
                     .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
             if (ctx.isRayTracingEnabled()) {
-                alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.callocStack(stack)
+                alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.calloc(stack)
                         .sType(org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
-                        .flags(0) // VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, when 1.2 is reachable
+                        .flags(org.lwjgl.vulkan.VK12.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
                         .address());
             }
             LongBuffer pMemory = stack.mallocLong(1);
@@ -10852,8 +11016,8 @@ final class VkTerrainRenderer {
     }
 
     private void createLightmapResources() {
-        try (MemoryStack stack = push()) {
-            VkImageCreateInfo imageInfo = VkImageCreateInfo.callocStack(stack)
+        try (MemoryStack stack = stackPush()) {
+            VkImageCreateInfo imageInfo = VkImageCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
                     .imageType(VK_IMAGE_TYPE_2D)
                     .format(VK_FORMAT_R8G8B8A8_UNORM)
@@ -10869,9 +11033,9 @@ final class VkTerrainRenderer {
             check(vkCreateImage(device(), imageInfo, null, pImage), "vkCreateImage(lightmap)");
             lightmapImage = pImage.get(0);
 
-            VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+            VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
             vkGetImageMemoryRequirements(device(), lightmapImage, req);
-            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+            VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(req.size())
                     .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
@@ -10880,7 +11044,7 @@ final class VkTerrainRenderer {
             lightmapMemory = pMemory.get(0);
             check(vkBindImageMemory(device(), lightmapImage, lightmapMemory, 0), "vkBindImageMemory(lightmap)");
 
-            VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.callocStack(stack)
+            VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO)
                     .image(lightmapImage)
                     .viewType(VK_IMAGE_VIEW_TYPE_2D)
@@ -10893,7 +11057,7 @@ final class VkTerrainRenderer {
             lightmapView = pView.get(0);
 
             int stagingSize = LIGHTMAP_SIZE * LIGHTMAP_SIZE * 4;
-            VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.callocStack(stack)
+            VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(stagingSize)
                     .usage(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
@@ -10904,7 +11068,7 @@ final class VkTerrainRenderer {
                 check(vkCreateBuffer(device(), bufferInfo, null, pBuffer), "vkCreateBuffer(lightmap)");
                 lightmapStagingBuffer[i] = pBuffer.get(0);
                 vkGetBufferMemoryRequirements(device(), lightmapStagingBuffer[i], req);
-                alloc = VkMemoryAllocateInfo.callocStack(stack)
+                alloc = VkMemoryAllocateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                         .allocationSize(req.size())
                         .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
@@ -10930,7 +11094,7 @@ final class VkTerrainRenderer {
     private void createSampledImage(MemoryStack stack, int imgWidth, int imgHeight, ByteBuffer[] levels,
                                     long[] out) {
         int mipLevels = levels.length;
-        VkImageCreateInfo imageInfo = VkImageCreateInfo.callocStack(stack)
+        VkImageCreateInfo imageInfo = VkImageCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
                 .imageType(VK_IMAGE_TYPE_2D)
                 .format(VK_FORMAT_R8G8B8A8_UNORM)
@@ -10946,9 +11110,9 @@ final class VkTerrainRenderer {
         check(vkCreateImage(device(), imageInfo, null, pImage), "vkCreateImage(sampled)");
         long image = pImage.get(0);
 
-        VkMemoryRequirements req = VkMemoryRequirements.mallocStack(stack);
+        VkMemoryRequirements req = VkMemoryRequirements.malloc(stack);
         vkGetImageMemoryRequirements(device(), image, req);
-        VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.callocStack(stack)
+        VkMemoryAllocateInfo alloc = VkMemoryAllocateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                 .allocationSize(req.size())
                 .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
@@ -10965,16 +11129,16 @@ final class VkTerrainRenderer {
         PointerBuffer ppData = stack.mallocPointer(1);
         for (int level = 0; level < mipLevels; level++) {
             int byteCount = levels[level].remaining();
-            VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.callocStack(stack)
+            VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
                     .size(byteCount)
                     .usage(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
                     .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
             check(vkCreateBuffer(device(), bufferInfo, null, pBuffer), "vkCreateBuffer(staging)");
             stagingBuffers[level] = pBuffer.get(0);
-            VkMemoryRequirements sreq = VkMemoryRequirements.mallocStack(stack);
+            VkMemoryRequirements sreq = VkMemoryRequirements.malloc(stack);
             vkGetBufferMemoryRequirements(device(), stagingBuffers[level], sreq);
-            VkMemoryAllocateInfo salloc = VkMemoryAllocateInfo.callocStack(stack)
+            VkMemoryAllocateInfo salloc = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
                     .allocationSize(sreq.size())
                     .memoryTypeIndex(findMemoryType(stack, sreq.memoryTypeBits(),
@@ -10993,12 +11157,12 @@ final class VkTerrainRenderer {
         check(vkWaitForFences(device(), fence, true, 1_000_000_000L), "vkWaitForFences(atlas)");
         vkResetFences(device(), fence);
         vkResetCommandBuffer(commandBuffer, 0);
-        VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.callocStack(stack)
+        VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                 .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
         check(vkBeginCommandBuffer(commandBuffer, begin), "vkBeginCommandBuffer(atlas)");
 
-        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.callocStack(1, stack);
+        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack);
         barrier.get(0)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
                 .srcAccessMask(0)
@@ -11014,7 +11178,7 @@ final class VkTerrainRenderer {
         vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, null, null, barrier);
 
-        VkBufferImageCopy.Buffer region = VkBufferImageCopy.callocStack(1, stack);
+        VkBufferImageCopy.Buffer region = VkBufferImageCopy.calloc(1, stack);
         for (int level = 0; level < mipLevels; level++) {
             final int levelWidth = Math.max(1, imgWidth >> level);
             final int levelHeight = Math.max(1, imgHeight >> level);
@@ -11030,18 +11194,20 @@ final class VkTerrainRenderer {
                 .dstAccessMask(VK_ACCESS_SHADER_READ_BIT)
                 .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
                 .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        int initAtlasStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | (ctx.isComputeCapable() ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
         vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, null, null, barrier);
+                initAtlasStages, 0, null, null, barrier);
 
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer(atlas)");
-        VkSubmitInfo submit = VkSubmitInfo.callocStack(stack)
+        VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
                 .pCommandBuffers(stack.pointers(commandBuffer));
         check(vkQueueSubmit(ctx.getGraphicsQueue(), submit, fence), "vkQueueSubmit(atlas)");
         check(vkWaitForFences(device(), fence, true, 5_000_000_000L), "vkWaitForFences(atlas upload)");
         vkResetFences(device(), fence);
         // Leave the fence signaled for the frame loop's initial wait
-        VkSubmitInfo empty = VkSubmitInfo.callocStack(stack).sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        VkSubmitInfo empty = VkSubmitInfo.calloc(stack).sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
         check(vkQueueSubmit(ctx.getGraphicsQueue(), empty, fence), "vkQueueSubmit(fence reprime)");
 
         for (int level = 0; level < mipLevels; level++) {
@@ -11049,7 +11215,7 @@ final class VkTerrainRenderer {
             vkFreeMemory(device(), stagingMemories[level], null);
         }
 
-        VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.callocStack(stack)
+        VkImageViewCreateInfo viewInfo = VkImageViewCreateInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO)
                 .image(image)
                 .viewType(VK_IMAGE_VIEW_TYPE_2D)
@@ -11254,6 +11420,10 @@ final class VkTerrainRenderer {
             return;
         }
         waitIdle();
+        if (pathTracer != null) {
+            pathTracer.destroy();
+            pathTracer = null;
+        }
         if (rayTracing != null) {
             rayTracing.destroy();
             rayTracing = null;
@@ -11382,7 +11552,7 @@ final class VkTerrainRenderer {
 
     /** Same, but returns -1 instead of throwing, for properties that are a preference. */
     private int findMemoryTypeOrNone(MemoryStack stack, int typeBits, int properties) {
-        VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.mallocStack(stack);
+        VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.malloc(stack);
         vkGetPhysicalDeviceMemoryProperties(device().getPhysicalDevice(), memProps);
         for (int i = 0; i < memProps.memoryTypeCount(); i++) {
             if ((typeBits & (1 << i)) != 0
@@ -11399,7 +11569,7 @@ final class VkTerrainRenderer {
         buf.put(code);
         buf.rewind();
         try {
-            VkShaderModuleCreateInfo info = VkShaderModuleCreateInfo.callocStack(stack)
+            VkShaderModuleCreateInfo info = VkShaderModuleCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
                     .pCode(buf);
             LongBuffer pModule = stack.mallocLong(1);

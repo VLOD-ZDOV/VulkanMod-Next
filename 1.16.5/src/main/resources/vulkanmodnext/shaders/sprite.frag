@@ -110,6 +110,35 @@ float fogFactor(int mode) {
     return exp(-scaled * scaled);
 }
 
+#ifdef CREATURE_PASS
+vec3 pbrNeutralTonemap(vec3 color) {
+    const float startCompression = 0.8 - 0.04;
+    const float desaturation = 0.15;
+    float x = min(color.r, min(color.g, color.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    color = max(color - offset, vec3(0.0));
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < startCompression) {
+        return color;
+    }
+    const float d = 1.0 - startCompression;
+    float newPeak = 1.0 - d * d / (peak + d - startCompression);
+    color *= newPeak / peak;
+    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return mix(color, vec3(newPeak), g);
+}
+vec3 evalLightColor(int cid) {
+    if (cid == 1) return vec3(1.00, 0.36, 0.08);
+    if (cid == 2) return vec3(1.00, 0.80, 0.42);
+    if (cid == 3) return vec3(0.54, 0.94, 1.00);
+    if (cid == 4) return vec3(0.76, 0.30, 1.00);
+    if (cid == 5) return vec3(1.00, 0.18, 0.14);
+    if (cid == 6) return vec3(0.24, 0.86, 1.00);
+    if (cid == 7) return vec3(0.95, 0.96, 1.00);
+    return vec3(1.00, 0.62, 0.26);
+}
+#endif
+
 void main() {
     // Worked out before the alpha test below, because a derivative taken after
     // part of a quad has been discarded is taken across fragments that are no
@@ -170,6 +199,64 @@ void main() {
     // fade towards a colour brighter than nothing without lighting the fog up.
     bool glint = draw.params.w > 0.5;
     vec3 shaded = glint ? tinted : tinted * texture(lightmap, light).rgb;
+#ifdef CREATURE_PASS
+    if (!glint && frame.lightInfo.w > 0.5) {
+        // In PT mode, shade creatures in the same linear radiance + PBR-neutral tonemap
+        // space as pt_trace.comp / pt_svgf_atrous.comp so mobs in caves, shadows, and at
+        // night match dark PT terrain instead of glowing with vanilla's sRGB lightmap floor.
+        float bl = clamp((vLight.x * 256.0 - 8.0) / 240.0, 0.0, 1.0);
+        float sl = clamp((vLight.y * 256.0 - 8.0) / 240.0, 0.0, 1.0);
+        vec3 N = faceOf(vRelative);
+        vec3 sunRaw = length(frame.sun.xyz) > 1.0e-4 ? normalize(frame.sun.xyz) : vec3(0.0, 1.0, 0.0);
+        float sy = sunRaw.y;
+        bool day = sy > -0.05;
+        float sunHeight = clamp((sy + 0.05) * 3.5, 0.0, 1.0);
+        float skyDay = day ? sunHeight : (max(0.0, -sy) * 0.14);
+        vec3 lDir = day ? sunRaw : -sunRaw;
+        float ndl = max(dot(N, lDir), 0.0);
+        float sunVis = smoothstep(0.72, 0.96, sl);
+        float skyVis = sl * sl;
+        vec3 sunCol = day ? vec3(2.25, 2.15, 1.98) : vec3(0.34, 0.48, 0.82);
+        vec3 skyAmb = day ? mix(vec3(0.04, 0.08, 0.16), vec3(0.28, 0.46, 0.78), sunHeight)
+                          : vec3(0.018, 0.032, 0.072);
+        vec3 ptRad = vec3(0.007);
+        ptRad += sunVis * sunCol * skyDay * (0.35 + 0.65 * ndl);
+        ptRad += skyVis * skyAmb * (0.55 + 0.45 * max(N.y, 0.0));
+
+        float dynSum = 0.0;
+        bool flashlight = frame.eye.w > 0.5;
+        vec3 camFwd = flashlight ? normalize(vec3(frame.mvp[0].w, frame.mvp[1].w, frame.mvp[2].w)) : vec3(0.0);
+        int lCount = clamp(int(frame.lightInfo.x + 0.5), 0, 32);
+        for (int i = 0; i < lCount; i++) {
+            vec4 lp = frame.lights[i];
+            vec3 toL = lp.xyz - vRelative;
+            float d2 = dot(toL, toL);
+            int rawW = int(floor(lp.w));
+            float r = max(float(rawW & 31), 1.0);
+            if (d2 < r * r) {
+                float d = sqrt(max(d2, 0.04));
+                float spot = 1.0;
+                if (flashlight && fract(lp.w) > 0.20) {
+                    spot = smoothstep(0.66, 0.90, dot(-toL / d, camFwd)) * 1.55;
+                }
+                if (spot > 0.001) {
+                    float atten = max(0.0, 1.0 - d / r);
+                    float w = atten * atten * (r / 15.0) * 1.45 * spot;
+                    float lNdl = max(dot(N, toL / d), 0.20);
+                    dynSum += w;
+                    ptRad += evalLightColor((rawW >> 5) & 7) * (w * lNdl);
+                }
+            }
+        }
+        if (bl > 0.02) {
+            float fillScale = mix(1.15, 0.18, clamp(dynSum * 0.45, 0.0, 1.0));
+            ptRad += vec3(1.0, 0.58, 0.24) * (pow(bl, 2.35) * fillScale);
+        }
+        vec3 albedo = min(pow(max(tinted, vec3(0.0)), vec3(2.2)), vec3(0.76));
+        vec3 mapped = pbrNeutralTonemap(ptRad * albedo * 0.57);
+        shaded = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+    }
+#endif
     int mode = int(frame.fogColor.a + 0.5);
     if (mode != 0) {
         shaded = mix(glint ? vec3(0.0) : frame.fogColor.rgb, shaded,
@@ -178,10 +265,15 @@ void main() {
     // Premultiplied, like the translucent terrain drawn in the same pass and
     // for the same reason: this target is blended over the game's frame a
     // second time, and only colour carrying its own coverage survives that.
-    outColor = vec4(shaded * texel.a, texel.a);
+    // Opaque creatures are drawn without blending in vanilla (alpha-tested only),
+    // so force alpha=1.0 after alpha-test to prevent semi-transparent mobs.
 #ifdef CREATURE_PASS
+    float outAlpha = glint ? texel.a : 1.0;
+    outColor = vec4(shaded * outAlpha, outAlpha);
     // Mirror opaque creatures into colorImage so water refraction sees submerged
     // entities and post-pass occlusion never reads background grass/leaves alpha.
     outScene = glint ? vec4(shaded * texel.a, 0.0) : vec4(shaded, 0.24);
+#else
+    outColor = vec4(shaded * texel.a, texel.a);
 #endif
 }

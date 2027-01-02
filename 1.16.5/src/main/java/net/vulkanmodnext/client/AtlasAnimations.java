@@ -1,7 +1,7 @@
 package net.vulkanmodnext.client;
 
 import net.minecraft.client.renderer.texture.NativeImage;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 
 /**
  * Carries the block atlas's animation frames over to the Vulkan copy of it.
@@ -90,7 +90,7 @@ public final class AtlasAnimations {
         if (headerCount == 0) {
             return;
         }
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context != null && VulkanConfig.isTerrainEnabled()) {
             context.updateAtlasRegions(header, headerCount, pixels, pixelCount);
         }

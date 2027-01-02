@@ -202,6 +202,7 @@ public final class VisibilityWalk {
     private int countX;
     private int countY;
     private int countZ;
+    private int minSectionY;
 
     /**
      * Prepares a walk over a grid of the given shape.
@@ -210,6 +211,10 @@ public final class VisibilityWalk {
      *         hand the frame back to vanilla
      */
     public boolean begin(int countXIn, int countYIn, int countZIn, int slots) {
+        return begin(countXIn, countYIn, countZIn, slots, 0);
+    }
+
+    public boolean begin(int countXIn, int countYIn, int countZIn, int slots, int minSectionYIn) {
         if (slots <= 0 || countXIn <= 0 || countYIn <= 0 || countZIn <= 0
                 || countXIn * countYIn * countZIn != slots) {
             return false;
@@ -217,6 +222,7 @@ public final class VisibilityWalk {
         countX = countXIn;
         countY = countYIn;
         countZ = countZIn;
+        minSectionY = minSectionYIn;
         if (stamp.length != slots) {
             stamp = new int[slots];
             emitted = new int[slots];
@@ -248,11 +254,11 @@ public final class VisibilityWalk {
 
     /** The grid slot a world position falls in, or -1 if it is outside the world. */
     public int slotOf(int x, int y, int z) {
-        if (y < 0 || y >= countY << 4) {
+        int j = (y >> 4) - minSectionY;
+        if (j < 0 || j >= countY) {
             return -1;
         }
         int i = floorMod(x >> 4, countX);
-        int j = y >> 4;
         int k = floorMod(z >> 4, countZ);
         return (k * countY + j) * countX + i;
     }
@@ -271,7 +277,7 @@ public final class VisibilityWalk {
         }
         record.vulkanmodnext$setGridSlot(slot);
         stamp[slot] = epoch;
-        push(record, x, y, z, floorMod(x >> 4, countX), y >> 4, floorMod(z >> 4, countZ), 0);
+        push(record, x, y, z, floorMod(x >> 4, countX), (y >> 4) - minSectionY, floorMod(z >> 4, countZ), 0);
         return record;
     }
 
@@ -293,7 +299,8 @@ public final class VisibilityWalk {
                            int playerX, int playerZ, int renderDistanceChunks,
                            boolean renderChunksMany) {
         int reach = renderDistanceChunks << 4;
-        int worldHeight = countY << 4;
+        int minY = minSectionY << 4;
+        int maxY = (minSectionY + countY) << 4;
         int order = 0;
         // Every record queued here had its slot written before it was queued.
         // If one ever does not, the index cannot describe the list, and saying
@@ -361,7 +368,7 @@ public final class VisibilityWalk {
 
                 // getRenderChunkOffset: out of the grid's reach, or out of the
                 // world's height, is no chunk at all.
-                if (ny < 0 || ny >= worldHeight) {
+                if (ny < minY || ny >= maxY) {
                     continue;
                 }
                 if (abs(playerX - nx) > reach || abs(playerZ - nz) > reach) {
@@ -440,10 +447,11 @@ public final class VisibilityWalk {
      * mapping is not one-to-one, and the honest answer there is "not visible".
      */
     public RenderInfo visibleSection(int chunkX, int sectionY, int chunkZ) {
-        if (!indexed || sectionY < 0 || sectionY >= countY) {
+        int slotY = sectionY - minSectionY;
+        if (!indexed || slotY < 0 || slotY >= countY) {
             return null;
         }
-        int slot = (floorMod(chunkZ, countZ) * countY + sectionY) * countX
+        int slot = (floorMod(chunkZ, countZ) * countY + slotY) * countX
                 + floorMod(chunkX, countX);
         if (emitted[slot] != epoch) {
             return null;

@@ -86,7 +86,10 @@ public final class VulkanConfig {
         }
         Properties out = new Properties();
         for (Settings.Setting setting : Settings.all()) {
-            out.setProperty(setting.key, Integer.toString(get(setting.key)));
+            // Persist stored VALUES rather than temporary COMMAND_LINE overrides.
+            Integer stored = VALUES.get(setting.key);
+            int value = stored != null ? stored : setting.fallback;
+            out.setProperty(setting.key, Integer.toString(value));
         }
         try (FileOutputStream stream = new FileOutputStream(file)) {
             out.store(stream, "VulkanMod 1.16.5 — see the in-game settings screen");
@@ -184,6 +187,19 @@ public final class VulkanConfig {
             {"waterRefraction", "vulkanmodnext.waterRefraction"},
             {"waterWaves", "vulkanmodnext.waterWaves"},
             {"wetSurfaces", "vulkanmodnext.wetSurfaces"},
+            {"smartAnimations", "vulkanmodnext.smartAnimations"},
+            {"rayTracing", "vulkanmodnext.rayTracing"},
+            {"rayTracingRadius", "vulkanmodnext.rayTracingRadius"},
+            {"pathTracing", "vulkanmodnext.pathTracing"},
+            {"pathTracingBounces", "vulkanmodnext.pathTracingBounces"},
+            {"ptStyle", "vulkanmodnext.ptStyle"},
+            {"ptRenderScale", "vulkanmodnext.ptRenderScale"},
+            {"ptExposure", "vulkanmodnext.ptExposure"},
+            {"ptGiStrength", "vulkanmodnext.ptGiStrength"},
+            {"ptDenoiser", "vulkanmodnext.ptDenoiser"},
+            {"ptClouds", "vulkanmodnext.ptClouds"},
+            {"ptNasaMode", "vulkanmodnext.ptNasaMode"},
+            {"heldFlashlight", "vulkanmodnext.heldFlashlight"},
     };
 
     /**
@@ -202,20 +218,28 @@ public final class VulkanConfig {
             if (setting == null) {
                 continue;
             }
-            if (!published && System.getProperty(pair[1]) != null) {
-                // Set on the command line before we ever ran. A launcher flag
-                // is a deliberate act and outranks the config file — the same
-                // rule the scratch stack follows, and the reason a diagnostic
-                // run can be made without editing somebody's settings.
-                //
-                // Remembered rather than decided again, because this method now
-                // runs every time a slider moves: asking "was it already set"
-                // on the second call would see the value this method itself
-                // wrote and hand the launcher flag back to the config file.
-                fromCommandLine.add(pair[0]);
-                continue;
+            if (!published) {
+                String raw = System.getProperty(pair[1]);
+                if (raw != null) {
+                    fromCommandLine.add(pair[0]);
+                    // Canonicalize numeric/boolean overrides (e.g. "1"/"0") so both
+                    // VulkanConfig.on() and Boolean.getBoolean() on the Vulkan side agree.
+                    String trimmed = raw.trim();
+                    Integer parsed = parseSettingValue(setting, trimmed);
+                    if (parsed != null) {
+                        COMMAND_LINE.put(setting.key, parsed);
+                        System.setProperty(pair[1], setting.bool
+                                ? Boolean.toString(parsed != 0) : Integer.toString(parsed));
+                    }
+                    continue;
+                }
             }
             if (fromCommandLine.contains(pair[0])) {
+                Integer forced = COMMAND_LINE.get(pair[0]);
+                if (forced != null) {
+                    System.setProperty(pair[1], setting.bool
+                            ? Boolean.toString(forced != 0) : Integer.toString(forced));
+                }
                 continue;
             }
             int value = get(pair[0]);
@@ -272,19 +296,31 @@ public final class VulkanConfig {
      */
     private static final Map<String, Integer> COMMAND_LINE = new ConcurrentHashMap<>();
 
+    private static boolean commandLineTaken;
+
+    private static Integer parseSettingValue(Settings.Setting setting, String trimmed) {
+        try {
+            int value = "true".equalsIgnoreCase(trimmed) ? 1
+                    : "false".equalsIgnoreCase(trimmed) ? 0 : Integer.parseInt(trimmed);
+            return clamp(setting, value);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
     private static void takeCommandLine() {
+        if (commandLineTaken) {
+            return;
+        }
+        commandLineTaken = true;
         for (Settings.Setting setting : Settings.all()) {
             String given = System.getProperty("vulkanmodnext." + setting.key);
             if (given == null) {
                 continue;
             }
-            given = given.trim();
-            try {
-                int value = "true".equalsIgnoreCase(given) ? 1
-                        : "false".equalsIgnoreCase(given) ? 0 : Integer.parseInt(given);
-                COMMAND_LINE.put(setting.key, clamp(setting, value));
-            } catch (NumberFormatException ignored) {
-                // Not ours to interpret; the stored value stands.
+            Integer parsed = parseSettingValue(setting, given.trim());
+            if (parsed != null) {
+                COMMAND_LINE.put(setting.key, parsed);
             }
         }
     }

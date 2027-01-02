@@ -195,8 +195,8 @@ void main() {
         return;
     }
 
-    // Apply GI boost ONCE after reconstruction (zero exponential blowup across 2..6 bounces!)
-    vec3 combinedRad = isSpecularSurface ? filteredDir : (filteredDir + filteredInd * u.ptTuning.z);
+    // Apply GI boost ONCE after reconstruction (preserves underwater specular GI too)
+    vec3 combinedRad = filteredDir + filteredInd * u.ptTuning.z;
     vec3 finalHdr = combinedRad * albSample.rgb * u.ptTuning.x;
 
     // Soft aerial perspective into horizon/sky haze (skipped underwater where volumetric ocean fog applies)

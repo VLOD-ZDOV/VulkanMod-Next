@@ -466,3 +466,6 @@ vulkanmodnext.applies.pt_svgf_denoiser=パストレーシングモードで即�
 vulkanmodnext.option.pt_clouds=PT 雲
 vulkanmodnext.tooltip.pt_clouds=パストレーシングの空に太陽光を散乱するプロシージャル2D Simplex雲を描画します（NASA PCモードでは6オクターブ）。
 vulkanmodnext.applies.pt_clouds=パストレーシングモードで即時適用されます。
+vulkanmodnext.option.pt_render_scale=PT レンダースケール
+vulkanmodnext.tooltip.pt_render_scale=パストレーシングの内部解像度スケール（50%%〜100%%）とCASシャープアップスケール。70〜75%%にすると1440p/4Kでも鮮明さを保ちつつFPSがほぼ倍増します。
+vulkanmodnext.applies.pt_render_scale=パストレーシングモードで即時適用されます。

@@ -38,13 +38,14 @@ public abstract class TextureMapAnimationMixin {
             ci.cancel();
             return;
         }
-        // From here to the return, every frame the game uploads is going into
-        // this atlas — so the mirror does not have to ask the driver which
-        // texture is bound, once per sprite. Only for the block atlas: the
-        // other sheets that come through here are not the one being mirrored.
-        if (((TextureMap) (Object) this) == Minecraft.getMinecraft().getTextureMapBlocks()) {
-            AtlasAnimations.beginAtlasStep();
+        // Smart Animations and Vulkan atlas mirroring apply ONLY to the main block atlas.
+        // Modded secondary TextureMaps (which often have 0 animated sprites) must run vanilla
+        // updateAnimations untouched so they neither thrash AnimatedSprites nor upload block
+        // sprites into the wrong GL texture.
+        if (((TextureMap) (Object) this) != Minecraft.getMinecraft().getTextureMapBlocks()) {
+            return;
         }
+        AtlasAnimations.beginAtlasStep();
         if (!VulkanConfig.isSmartAnimations()) {
             return;
         }
@@ -74,7 +75,9 @@ public abstract class TextureMapAnimationMixin {
      */
     @Inject(method = "updateAnimations", at = @At("RETURN"))
     private void vulkanmodnext$sendFrames(CallbackInfo ci) {
-        TerrainHooks.flushAtlasAnimations();
-        AtlasAnimations.endAtlasStep();
+        if (((TextureMap) (Object) this) == Minecraft.getMinecraft().getTextureMapBlocks()) {
+            TerrainHooks.flushAtlasAnimations();
+            AtlasAnimations.endAtlasStep();
+        }
     }
 }

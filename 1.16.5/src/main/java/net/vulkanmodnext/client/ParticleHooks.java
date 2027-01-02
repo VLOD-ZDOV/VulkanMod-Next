@@ -10,7 +10,7 @@ import net.minecraft.client.renderer.culling.ClippingHelper;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.util.math.vector.Matrix4f;
 import net.vulkanmodnext.mixin.ParticleManagerAccess;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 
 import java.util.Map;
 import java.util.Queue;
@@ -94,7 +94,7 @@ public final class ParticleHooks {
      *
      * @return how many batches were parked
      */
-    static int capture(VkContext context, MatrixStack matrices, Matrix4f projection,
+    static int capture(VulkanBridge context, MatrixStack matrices, Matrix4f projection,
                        double viewX, double viewY, double viewZ) {
         // Without the patch that keeps the game from drawing them again,
         // taking them here would draw them twice; see PatchQuarantine.

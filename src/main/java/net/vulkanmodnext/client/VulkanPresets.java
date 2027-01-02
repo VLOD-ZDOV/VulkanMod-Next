@@ -159,6 +159,7 @@ public final class VulkanPresets {
         // still owning it: a preset that leaves a setting alone is a setting
         // nobody can get back to a known state.
         boolean smartAnimations = VulkanConfig.DEF_SMART_ANIMATIONS;
+        boolean buildNearOffThread = VulkanConfig.DEF_BUILD_NEAR_OFF_THREAD;
         int renderScale = VulkanConfig.DEF_RENDER_SCALE;
         boolean smartLeaves = VulkanConfig.DEF_SMART_LEAVES;
         boolean particleFrustumCull = VulkanConfig.DEF_PARTICLE_FRUSTUM_CULL;
@@ -302,9 +303,12 @@ public final class VulkanPresets {
         beautiful(mc);
         VulkanConfig.setRenderScale(100);
         VulkanConfig.setSunShadows(100);
-        VulkanConfig.setTracedLights(4);
+        VulkanConfig.setTracedLights(8);
         VulkanConfig.setTracedBlockLight(100);
         VulkanConfig.setTemporalAccumulation(85);
+        VulkanConfig.setGodRays(60);
+        VulkanConfig.setPtExposure(100);
+        VulkanConfig.setHeldFlashlight(false);
         VulkanConfig.setPtNasaMode(true);
         if (mc != null && mc.gameSettings != null && mc.gameSettings.renderDistanceChunks < 16) {
             mc.gameSettings.renderDistanceChunks = 16;
@@ -503,6 +507,9 @@ public final class VulkanPresets {
         look.fpsLimit = 260;
         look.vsync = false;
         look.smartLeaves = true;
+        look.smartAnimations = true;
+        look.buildNearOffThread = true;
+        look.particleFrustumCull = true;
         look.maxParticles = 1000;
         look.signTextDistance = 24;
         apply(mc, look);
@@ -569,8 +576,11 @@ public final class VulkanPresets {
         look.renderDistanceCap = 8;
         look.fpsLimit = 60;
         look.vsync = true;
-        look.renderScale = 75;
+        look.renderScale = 60;
         look.smartLeaves = true;
+        look.smartAnimations = true;
+        look.buildNearOffThread = true;
+        look.particleFrustumCull = true;
         look.maxParticles = 400;
         look.signTextDistance = 16;
         apply(mc, look);
@@ -592,6 +602,8 @@ public final class VulkanPresets {
         // reached for a preset to put things right was, until this line, given
         // the same broken picture with different lighting.
         VulkanConfig.clearDiagnosticViews();
+        VulkanConfig.setPtNasaMode(false);
+        VulkanConfig.setPathTracing(false);
         VulkanConfig.setTerrainEnabled(true);
         // Owned for the same reason as the terrain switch above. Water
         // reflection, waves, refraction, caustics, ice shine and the sun's glint
@@ -609,7 +621,8 @@ public final class VulkanPresets {
         VulkanConfig.setDepthBlitEnabled(true);
         VulkanConfig.setCullingEnabled(true);
         VulkanConfig.setFramesInFlight(look.framesInFlight);
-        VulkanConfig.setGeometryBudgetMiB(0);
+        VulkanConfig.setGeometryBudgetMiB(look.geometryBudgetMiB);
+        VulkanConfig.setBuildNearOffThread(look.buildNearOffThread);
         VulkanConfig.setDirectionalLight(look.directionalLight);
         VulkanConfig.setHeightFog(look.heightFog);
         VulkanConfig.setHeightFogDepth(look.heightFogDepth);

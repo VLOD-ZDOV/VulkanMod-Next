@@ -278,7 +278,7 @@ final class VkTerrainRenderer {
      * build. If a scene ever needs more than this, the ones past it are drawn
      * by the game as they always were.
      */
-    private static final int SPRITE_SLOTS = 48;
+    private static final int SPRITE_SLOTS = 512;
     /** Slots below this belong to the game's permanent sheets. */
     private static final int FIRST_SKIN_SLOT = 4;
     /**
@@ -331,6 +331,8 @@ final class VkTerrainRenderer {
     private final long[] spriteMemories = new long[SPRITE_SLOTS];
     private final long[] spriteViews = new long[SPRITE_SLOTS];
     private final int[] spriteGlIds = new int[SPRITE_SLOTS];
+    private final long[] spriteLastUsed = new long[SPRITE_SLOTS];
+    private long spriteUseClock;
 
     private long[] spriteVertexBuffers;
     private long[] spriteVertexMemories;
@@ -1139,11 +1141,15 @@ final class VkTerrainRenderer {
         foliageCount = 0;
         cutoutCount = 0;
         translucentCount = 0;
+        translucentRecordedFrame = -1L;
+        if (creatureVertexCount != null) {
+            java.util.Arrays.fill(creatureVertexCount, 0);
+        }
         if (rayTracing != null) {
             rayTracing.clearWorld();
         }
         if (pathTracer != null) {
-            pathTracer.resetHistory();
+            pathTracer.releaseImages();
         }
     }
 
@@ -1574,6 +1580,15 @@ final class VkTerrainRenderer {
         if (atlasImage == 0 || headerCount == 0 || pixelCount == 0) {
             return;
         }
+        int kept = 0;
+        for (int i = 0; i < headerCount; i += 6) {
+            if (header[i] - atlasBaseLevel >= 0) {
+                kept += 6;
+            }
+        }
+        if (kept == 0) {
+            return;
+        }
         int bytes = pixelCount * 4;
         if (atlasPendingBytes + bytes > ATLAS_PENDING_MAX_BYTES) {
             // Frames have stopped coming. Start again from this tick rather than
@@ -1584,9 +1599,9 @@ final class VkTerrainRenderer {
             atlasPendingDropped++;
         }
         ensurePendingCapacity(atlasPendingBytes + bytes);
-        if (atlasPendingHeaderCount + headerCount > atlasPendingHeader.length) {
+        if (atlasPendingHeaderCount + kept > atlasPendingHeader.length) {
             atlasPendingHeader = java.util.Arrays.copyOf(atlasPendingHeader,
-                    Math.max(atlasPendingHeaderCount + headerCount, atlasPendingHeader.length * 2));
+                    Math.max(atlasPendingHeaderCount + kept, atlasPendingHeader.length * 2));
         }
         // The game's pixels are 0xAARRGGBB in an int; the image wants the bytes
         // in the order red, green, blue, alpha. Written straight into the
@@ -1603,28 +1618,22 @@ final class VkTerrainRenderer {
         // The offsets in the header count pixels from the start of this tick's
         // array; they have to count from the start of everything waiting.
         int pixelsAlready = atlasPendingBytes / 4;
-        int kept = 0;
+        int written = 0;
         for (int i = 0; i < headerCount; i += 6) {
-            // Into this side's numbering, and dropped rather than remapped when
-            // it lands below the bottom of the mirror. Under flat colours the
-            // full-size levels are not in the image at all, so a copy still
-            // carrying the game's level number would write into whichever level
-            // happens to hold that number here — the wrong sprite, at the wrong
-            // size, once a tick.
             int level = header[i] - atlasBaseLevel;
             if (level < 0) {
                 continue;
             }
-            int at = atlasPendingHeaderCount + kept;
+            int at = atlasPendingHeaderCount + written;
             atlasPendingHeader[at] = level;
             atlasPendingHeader[at + 1] = header[i + 1];
             atlasPendingHeader[at + 2] = header[i + 2];
             atlasPendingHeader[at + 3] = header[i + 3];
             atlasPendingHeader[at + 4] = header[i + 4];
             atlasPendingHeader[at + 5] = header[i + 5] + pixelsAlready;
-            kept += 6;
+            written += 6;
         }
-        atlasPendingHeaderCount += kept;
+        atlasPendingHeaderCount += written;
         atlasPendingBytes += bytes;
         atlasTicksQueued++;
     }
@@ -1684,7 +1693,9 @@ final class VkTerrainRenderer {
      * to find that out.
      */
     private void recordAtlasUpload(MemoryStack stack) {
-        if (atlasPendingBytes == 0 || atlasImage == 0) {
+        if (atlasPendingBytes == 0 || atlasPendingHeaderCount == 0 || atlasImage == 0) {
+            atlasPendingBytes = 0;
+            atlasPendingHeaderCount = 0;
             return;
         }
         if (!pendingFitsAtlas()) {
@@ -1838,6 +1849,10 @@ final class VkTerrainRenderer {
     }
 
     synchronized void updateAtlas(int atlasGlId) {
+        updateAtlas(atlasGlId, false);
+    }
+
+    private synchronized void updateAtlas(int atlasGlId, boolean keepSpriteSheets) {
         ctx.ensureGlCapabilities();
         // Remembered so that the flat-colour switch can rebuild this copy on
         // the spot. It decides how much of the chain is mirrored, which is not
@@ -1847,8 +1862,10 @@ final class VkTerrainRenderer {
         // The atlas is rebuilt on a resource reload, and so is every other
         // sheet the game owns: their GL names are handed out again from
         // scratch. Keeping copies made from the old ones would draw last
-        // pack's rain.
-        forgetSpriteSheets();
+        // pack's rain. When only toggling Flat Block Colours, keep them.
+        if (!keepSpriteSheets) {
+            forgetSpriteSheets();
+        }
         try (MemoryStack stack = stackPush()) {
             int previous = GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D);
             GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, atlasGlId);
@@ -1896,10 +1913,12 @@ final class VkTerrainRenderer {
      * all — not to pull it and then drop it.
      */
     private ByteBuffer[] readAtlasLevels() {
+        int maxLevel = GL11C.glGetTexParameteri(GL11C.GL_TEXTURE_2D, GL12C.GL_TEXTURE_MAX_LEVEL);
+        int levelCap = maxLevel >= 0 ? maxLevel + 1 : 32;
         int levelCount = 0;
         int w = atlasWidth;
         int h = atlasHeight;
-        while (w >= 1 && h >= 1) {
+        while (w >= 1 && h >= 1 && levelCount < levelCap) {
             if (levelCount > 0
                     && GL11C.glGetTexLevelParameteri(GL11C.GL_TEXTURE_2D, levelCount,
                             GL11C.GL_TEXTURE_WIDTH) != w) {
@@ -2021,6 +2040,9 @@ final class VkTerrainRenderer {
             if (chunkCount > peakDrawsNeeded) {
                 peakDrawsNeeded = chunkCount;
             }
+            if (!framePathTraced && chunkCount > indirectDrawCapacity) {
+                ensureDrawBatchCapacity(chunkCount);
+            }
             long t = System.nanoTime();
             long waitBefore = translucentWaitNanos;
             boolean taken = renderTranslucent(chunks, chunkCount, mvp, viewX, viewY, viewZ, mirror);
@@ -2036,6 +2058,9 @@ final class VkTerrainRenderer {
             // Sized from the previous frame's largest layer as well, so a growth
             // step is not spent on SOLID only to be undone by CUTOUT.
             boolean ptWanted = pathTracingWanted();
+            if (!ptWanted && framePathTraced && pathTracer != null) {
+                pathTracer.releaseImages();
+            }
             int prevPeak = peakDrawsNeeded;
             if (!ptWanted) {
                 ensureDrawBatchCapacity(Math.max(chunkCount, prevPeak) * RUNS_PER_CHUNK);
@@ -2046,7 +2071,7 @@ final class VkTerrainRenderer {
             updateRayTracing(tracedChunks, traced, mirror, viewX, viewY, viewZ);
             if (ptWanted) {
                 if (pathTracer == null) {
-                    pathTracer = new VkPathTracer(ctx, framesInFlight);
+                    pathTracer = new VkPathTracer(ctx, framesInFlight, pipelineCacheHandle);
                 }
                 float seconds = frozenSeconds >= 0.0f
                         ? frozenSeconds
@@ -2074,7 +2099,7 @@ final class VkTerrainRenderer {
                 framePathTraced = false;
             }
         } else if ((layerOrdinal == LAYER_CUTOUT_MIPPED || layerOrdinal == LAYER_CUTOUT)
-                && TRACE_FOLIAGE && ctx.isRayTracingEnabled()) {
+                && (TRACE_FOLIAGE || pathTracingWanted()) && ctx.isRayTracingEnabled()) {
             rememberForTracing(layerOrdinal, chunks, chunkCount);
             if (chunkCount > peakDrawsNeeded) {
                 peakDrawsNeeded = chunkCount;
@@ -2376,7 +2401,9 @@ final class VkTerrainRenderer {
     private boolean framePathTraced;
 
     private boolean pathTracingWanted() {
-        return Boolean.getBoolean("vulkanmodnext.pathTracing") && ctx.isPathTracingCapable();
+        return Boolean.getBoolean("vulkanmodnext.pathTracing")
+                && ctx.isPathTracingCapable()
+                && (pathTracer == null || !pathTracer.isBroken());
     }
 
     private int pathTracingBounces() {
@@ -2395,6 +2422,8 @@ final class VkTerrainRenderer {
     /** Solid and leaves in one array, which is what the structures are built from. */
     private int[] tracedChunks = new int[0];
 
+    private long translucentRecordedFrame = -1L;
+
     private void rememberForTracing(int layerOrdinal, int[] chunks, int chunkCount) {
         int needed = chunkCount * 4;
         if (layerOrdinal == LAYER_TRANSLUCENT) {
@@ -2403,6 +2432,7 @@ final class VkTerrainRenderer {
             }
             System.arraycopy(chunks, 0, translucentChunks, 0, needed);
             translucentCount = chunkCount;
+            translucentRecordedFrame = frameCounter;
             return;
         }
         boolean leaves = layerOrdinal == LAYER_CUTOUT_MIPPED;
@@ -2424,6 +2454,9 @@ final class VkTerrainRenderer {
     }
 
     private int combineForTracing(int[] chunks, int chunkCount) {
+        if (translucentRecordedFrame < frameCounter) {
+            translucentCount = 0;
+        }
         tracedSolidCount = chunkCount;
         tracedFoliageEnd = chunkCount + foliageCount;
         tracedCutoutEnd = tracedFoliageEnd + cutoutCount;
@@ -2469,6 +2502,9 @@ final class VkTerrainRenderer {
             rayTracing.setCreatureGeometry(spriteVertexBuffers[previous],
                     (long) creatureFirstVertex[previous] * SPRITE_VERTEX_STRIDE,
                     creatureVertexCount[previous]);
+            if (previous >= 0 && previous < creatureLastReaderSlot.length) {
+                creatureLastReaderSlot[previous] = activeFrameSlot;
+            }
             // Moved by however far the view has come since they were drawn,
             // or a mob's shadow trails it by one frame of the camera's motion:
             // a tenth of a block walking, half a block flying.
@@ -2975,8 +3011,8 @@ final class VkTerrainRenderer {
                     .pClearValues(clears);
             vkCmdBeginRenderPass(commandBuffer, rpBegin, VK_SUBPASS_CONTENTS_INLINE);
 
-            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
-                    0, stack.longs(descriptorSet), null);
+            // Descriptor sets are bound in drawChunks() after writeStructureDescriptors()
+            // so updating binding 7 (TLAS) never invalidates an already-bound set.
             vkCmdBindIndexBuffer(commandBuffer, quadIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
 
             org.lwjgl.vulkan.VkViewport.Buffer viewport = org.lwjgl.vulkan.VkViewport.calloc(1, stack);
@@ -3425,16 +3461,38 @@ final class VkTerrainRenderer {
         if (glTextureId <= 0) {
             return 0;
         }
+        long stamp = ++spriteUseClock;
         for (int slot = FIRST_SKIN_SLOT; slot < SPRITE_SLOTS; slot++) {
             if (spriteGlIds[slot] == glTextureId && spriteImages[slot] != 0) {
+                spriteLastUsed[slot] = stamp;
                 return slot;
             }
         }
         for (int slot = FIRST_SKIN_SLOT; slot < SPRITE_SLOTS; slot++) {
             if (spriteImages[slot] == 0) {
                 updateSpriteTexture(slot, glTextureId);
-                return spriteImages[slot] == 0 ? 0 : slot;
+                if (spriteImages[slot] != 0) {
+                    spriteLastUsed[slot] = stamp;
+                    return slot;
+                }
+                return 0;
             }
+        }
+        // All 508 skin slots are occupied: evict the least-recently-used skin safely.
+        int victim = FIRST_SKIN_SLOT;
+        long oldest = spriteLastUsed[victim];
+        for (int slot = FIRST_SKIN_SLOT + 1; slot < SPRITE_SLOTS; slot++) {
+            if (spriteLastUsed[slot] < oldest) {
+                oldest = spriteLastUsed[slot];
+                victim = slot;
+            }
+        }
+        vkDeviceWaitIdle(device());
+        destroySpriteImage(victim);
+        updateSpriteTexture(victim, glTextureId);
+        if (spriteImages[victim] != 0) {
+            spriteLastUsed[victim] = stamp;
+            return victim;
         }
         skinSlotsExhausted++;
         return 0;
@@ -3594,6 +3652,8 @@ final class VkTerrainRenderer {
      * and the shared index buffer — may be destroyed and rebuilt here, and
      * neither may be in flight when that happens.
      */
+    private final int[] creatureLastReaderSlot = new int[]{-1, -1, -1, -1};
+
     private boolean prepareSprites() {
         int slot = activeFrameSlot;
         if (creatureVertexCount != null && slot >= 0 && slot < creatureVertexCount.length) {
@@ -3602,13 +3662,17 @@ final class VkTerrainRenderer {
         if (spriteBatchCount == 0 || spritePipeline == 0) {
             return false;
         }
-        // When PT reads the previous frame's sprite buffer via BDA with 2 frames in flight,
-        // ensure the other slot's opaque/PT submission has finished before overwriting this buffer.
-        if (framePathTraced && framesInFlight == 2 && fences != null) {
-            int other = (slot + 1) & 1;
-            if (fences[other] != 0L) {
-                vkWaitForFences(device(), fences[other], true, 5_000_000_000L);
+        // Wait for the exact submission that last read this creature vertex buffer via BDA/AS.
+        if (slot >= 0 && slot < creatureLastReaderSlot.length) {
+            int reader = creatureLastReaderSlot[slot];
+            if (reader >= 0 && fences != null && reader < fences.length && fences[reader] != 0L) {
+                int waitRes = vkWaitForFences(device(), fences[reader], true, 5_000_000_000L);
+                if (waitRes != VK_SUCCESS) {
+                    clearSprites();
+                    return false;
+                }
             }
+            creatureLastReaderSlot[slot] = -1;
         }
         long bytes = (long) spriteScratchVertices * SPRITE_VERTEX_STRIDE;
         if (!ensureSpriteVertexCapacity(slot, bytes)) {
@@ -3694,12 +3758,17 @@ final class VkTerrainRenderer {
     }
 
     /** Records this frame's sprite batches into the translucent pass. */
+    private static final int SPRITE_STAGE_CREATURES = 0;
+    private static final int SPRITE_STAGE_PARTICLES = 1;
+    private static final int SPRITE_STAGE_WEATHER = 2;
+
     /**
-     * @param creatures true to draw only the creature skins, false for
-     *                  everything else — the two live in different subpasses
-     *                  and cannot be recorded together
+     * @param stage {@link #SPRITE_STAGE_CREATURES} for creature skins (pass 1),
+     *              {@link #SPRITE_STAGE_PARTICLES} for particles drawn before water,
+     *              {@link #SPRITE_STAGE_WEATHER} for rain/snow drawn after water
      */
-    private void drawSprites(MemoryStack stack, VkCommandBuffer cmd, boolean creatures) {
+    private void drawSprites(MemoryStack stack, VkCommandBuffer cmd, int stage) {
+        boolean creatures = stage == SPRITE_STAGE_CREATURES;
         int slot = activeFrameSlot;
         long boundPipeline = 0;
         vkCmdBindVertexBuffers(cmd, 0, stack.longs(spriteVertexBuffers[slot]), stack.longs(0L));
@@ -3730,11 +3799,18 @@ final class VkTerrainRenderer {
             int first = spriteBatches[b * 3];
             int count = spriteBatches[b * 3 + 1];
             int sheet = spriteBatches[b * 3 + 2];
-            // Which half of the pass this batch belongs to. A creature skin is
-            // any slot past the game's own sheets, and those are drawn in the
-            // subpass that owns the depth attachment.
-            if ((sheet >= FIRST_SKIN_SLOT) != creatures) {
-                continue;
+            if (stage == SPRITE_STAGE_CREATURES) {
+                if (sheet < FIRST_SKIN_SLOT) {
+                    continue;
+                }
+            } else if (stage == SPRITE_STAGE_PARTICLES) {
+                if (sheet >= 2) {
+                    continue;
+                }
+            } else {
+                if (sheet != 2 && sheet != 3) {
+                    continue;
+                }
             }
             long set = spriteSets[sheet];
             // Slot 0 borrows the terrain's atlas and has no image of its own;
@@ -3805,7 +3881,7 @@ final class VkTerrainRenderer {
             // right to be a build input — asked for only where tracing is
             // actually on, because both are features a device has to have.
             int usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-            boolean traced = ctx.isRayTracingEnabled();
+            boolean traced = ctx.isRayTracingCapable();
             if (traced) {
                 usage |= org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                         | org.lwjgl.vulkan.KHRAccelerationStructure
@@ -4226,12 +4302,12 @@ final class VkTerrainRenderer {
             vkCmdSetScissor(cmd, 0, scissor);
 
             if (sprites) {
-                drawSprites(stack, cmd, true);
+                drawSprites(stack, cmd, SPRITE_STAGE_CREATURES);
             }
             vkCmdEndRenderPass(cmd);
 
-            // Pass 2: particles, weather, and translucent terrain (water/glass)
-            // reading updated depthImage and colorImage.
+            // Pass 2: particles, translucent terrain (water/glass), then weather (rain/snow)
+            // matching vanilla render order so water never paints over rain and snow.
             VkRenderPassBeginInfo rpTranslucent = VkRenderPassBeginInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO)
                     .renderPass(translucentRenderPass)
@@ -4243,9 +4319,8 @@ final class VkTerrainRenderer {
             vkCmdSetScissor(cmd, 0, scissor);
 
             if (sprites) {
-                drawSprites(stack, cmd, false);
+                drawSprites(stack, cmd, SPRITE_STAGE_PARTICLES);
             }
-            clearSprites();
 
             if (!framePathTraced) {
                 VkCommandBuffer previous = commandBuffer;
@@ -4256,6 +4331,11 @@ final class VkTerrainRenderer {
                     commandBuffer = previous;
                 }
             }
+
+            if (sprites) {
+                drawSprites(stack, cmd, SPRITE_STAGE_WEATHER);
+            }
+            clearSprites();
 
             vkCmdEndRenderPass(cmd);
             if (timestampsSupported) {
@@ -4422,12 +4502,18 @@ final class VkTerrainRenderer {
     /** Blends the translucent target over the game's frame. */
     private void compositeTranslucent() {
         try (MemoryStack stack = stackPush()) {
+            // Export creature+terrain depth back to OpenGL's own depth buffer when
+            // sharedDepth is inactive, so post-pass occlusion/god-rays see creatures
+            // instead of plants behind them. Never read glDepthTexture while it is
+            // bound as the active FBO depth attachment (depthShared).
+            boolean writeDepth = !depthShared && glDepthTexture != 0
+                    && translucentWriteDepthUniform != -1 && translucentDepthUniform != -1;
             if (SHARED_SEMAPHORES) {
                 IntBuffer noBuffers = stack.mallocInt(0);
-                IntBuffer textures = depthShared && EXTERNAL_QUEUE_TRANSFER
+                IntBuffer textures = (depthShared || writeDepth) && EXTERNAL_QUEUE_TRANSFER
                         ? stack.ints(glTranslucentTexture, glColorTexture, glDepthTexture)
                         : stack.ints(glTranslucentTexture);
-                IntBuffer layouts = depthShared && EXTERNAL_QUEUE_TRANSFER
+                IntBuffer layouts = (depthShared || writeDepth) && EXTERNAL_QUEUE_TRANSFER
                         ? stack.ints(glSharedLayout(), glSharedLayout(), glSharedDepthLayout())
                         : stack.ints(glSharedLayout());
                 setFenceValue(glTranslucentWaitSemaphore, translucentSignalFenceValue);
@@ -4446,15 +4532,13 @@ final class VkTerrainRenderer {
             GL11C.glDisable(org.lwjgl.opengl.GL11.GL_ALPHA_TEST);
             GL11C.glDisable(GL11C.GL_CULL_FACE);
             GL11C.glDisable(GL11C.GL_SCISSOR_TEST);
-            // Export creature+terrain depth back to OpenGL's own depth buffer when
-            // sharedDepth is inactive, so post-pass occlusion/god-rays see creatures
-            // instead of plants behind them. Never read glDepthTexture while it is
-            // bound as the active FBO depth attachment (depthShared).
-            boolean writeDepth = !depthShared && glDepthTexture != 0
-                    && translucentWriteDepthUniform != -1 && translucentDepthUniform != -1;
             if (writeDepth) {
+                // Vulkan already depth-tested every pixel in glTranslucentTexture against
+                // the full terrain + GL entity + VK creature depth buffer. Use GL_ALWAYS so
+                // water/portal pixels never Z-fight (+/-1 ULP) against D24 terrain depth
+                // while still updating GL depth for Vulkan-drawn creatures.
                 GL11C.glEnable(GL11C.GL_DEPTH_TEST);
-                GL11C.glDepthFunc(GL11C.GL_LEQUAL);
+                GL11C.glDepthFunc(GL11C.GL_ALWAYS);
                 GL11C.glDepthMask(true);
             } else {
                 GL11C.glDisable(GL11C.GL_DEPTH_TEST);
@@ -4695,7 +4779,7 @@ final class VkTerrainRenderer {
             // after the whole frame would have to tell sky from a distant hill,
             // and the only thing that could answer is a depth buffer the game
             // keeps as a renderbuffer and will not let anyone read.
-            if (skyGradient > 0.0f && fogState[3] > 0.5f) {
+            if (!framePathTraced && skyGradient > 0.0f && fogState[3] > 0.5f) {
                 paintSkyGradient();
             }
 
@@ -7960,7 +8044,7 @@ final class VkTerrainRenderer {
 
         createFrameUniforms(stack);
 
-        boolean tracing = ctx.isRayTracingEnabled() && ctx.isRayQuerySupported();
+        boolean tracing = ctx.isRayTracingCapable() && ctx.isRayQuerySupported();
         VkDescriptorSetLayoutBinding.Buffer bindings =
                 VkDescriptorSetLayoutBinding.calloc(tracing ? 7 : 6, stack);
         bindings.get(0).binding(0)
@@ -8392,7 +8476,7 @@ final class VkTerrainRenderer {
         MemoryUtil.memPutFloat(base + 1024, cameraOffset[0]);
         MemoryUtil.memPutFloat(base + 1028, cameraOffset[1]);
         MemoryUtil.memPutFloat(base + 1032, cameraOffset[2]);
-        MemoryUtil.memPutFloat(base + 1036, 0.0f);
+        MemoryUtil.memPutFloat(base + 1036, Boolean.getBoolean("vulkanmodnext.heldFlashlight") ? 1.0f : 0.0f);
     }
 
     /**
@@ -8522,7 +8606,9 @@ final class VkTerrainRenderer {
      * tracing path to daylight would have taken that with it.
      */
     private boolean tracingWanted() {
-        return rayTracing != null
+        return ctx.isRayTracingEnabled()
+                && rayTracing != null
+                && !rayTracing.isBroken()
                 && ctx.isRayQuerySupported()
                 && rayTracing.topLevel(activeFrameSlot) != 0
                 && (sunShadowStrength() > 0.0f || tracedLights() > 0);
@@ -8596,6 +8682,7 @@ final class VkTerrainRenderer {
         showOcclusion = "true".equals(System.getProperty("vulkanmodnext.showOcclusion"));
         showMotion = "true".equals(System.getProperty("vulkanmodnext.showMotion"));
         motionOverWorld = "true".equals(System.getProperty("vulkanmodnext.motionOverWorld"));
+        boolean sceneWasWanted = sceneWanted();
         showReflections = "true".equals(System.getProperty("vulkanmodnext.showReflections"));
         showAccumulation = "true".equals(System.getProperty("vulkanmodnext.showAccumulation"));
         frameThrottled = "true".equals(System.getProperty("vulkanmodnext.frameThrottled"));
@@ -8641,7 +8728,6 @@ final class VkTerrainRenderer {
         // and a set that was never rewritten still holds the block atlas, so
         // the water reflected every texture in the game at once. Two lines in
         // the wrong order, and the symptom named nothing that was near them.
-        boolean sceneWasWanted = sceneWanted();
         waterRefraction = wantedRefraction;
         screenReflections = wantedReflections;
         if (sceneWanted() != sceneWasWanted) {
@@ -8672,7 +8758,7 @@ final class VkTerrainRenderer {
      * taken from the colour of grass.
      */
     private boolean sceneWanted() {
-        return screenReflections > 0.0f || waterRefraction > 0.0f;
+        return screenReflections > 0.0f || waterRefraction > 0.0f || showReflections;
     }
 
     /** How much the water bends what is seen through it; 0 = off. */
@@ -8745,7 +8831,7 @@ final class VkTerrainRenderer {
         // grow levels it was not created with any more than a sampler can be
         // edited. This is the same work a resource pack change does, on a
         // switch nobody flicks twice a second.
-        updateAtlas(atlasGlId);
+        updateAtlas(atlasGlId, true);
         LOGGER.info("Block texture sampling switched to {}: {} of the atlas' {} mip level(s) mirrored",
                 flatBlockColours() ? "one flat colour per face" : "the full atlas",
                 atlasLevels, atlasLevels + atlasBaseLevel);
@@ -8794,7 +8880,9 @@ final class VkTerrainRenderer {
             sceneColorInfo.get(0)
                     .sampler(sceneColorSampler)
                     .imageView(sceneReady ? colorView : atlasView)
-                    .imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    .imageLayout(sceneReady
+                            ? sharedLayout()
+                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             VkDescriptorImageInfo.Buffer sceneDepthInfo = VkDescriptorImageInfo.calloc(1, stack);
             sceneDepthInfo.get(0)
                     .sampler(sceneSampler)
@@ -9156,7 +9244,7 @@ final class VkTerrainRenderer {
 
     private void createPipeline(MemoryStack stack) {
         createPipelineSet(stack, false);
-        if (ctx.isRayTracingEnabled() && ctx.isRayQuerySupported()) {
+        if (ctx.isRayTracingCapable() && ctx.isRayQuerySupported()) {
             // A second set of exactly the same pipelines, differing only in
             // which build of the fragment shader they carry. Two sets rather
             // than one with a switch inside: the tracing build names an
@@ -9956,7 +10044,9 @@ final class VkTerrainRenderer {
                         // light that landed somewhere else, so that is what is
                         // added — the source keeps the look it earned.
                         + "    float self = texture2D(uScene, uv).a;\n"
-                        + "    gl_FragColor = vec4(glow * uStrength * 1.8 * (1.0 - self), 0.0);\n"
+                        + "    vec3 bloomVal = glow * uStrength * 1.35;\n"
+                        + "    bloomVal = bloomVal / (1.0 + bloomVal * 0.75);\n"
+                        + "    gl_FragColor = vec4(bloomVal * (1.0 - self), 0.0);\n"
                         + "}\n");
         GL20C.glUseProgram(bloomAddProgram);
         GL20C.glUniform1i(GL20C.glGetUniformLocation(bloomAddProgram, "uScene"), 1);
@@ -10897,7 +10987,7 @@ final class VkTerrainRenderer {
                     // which needs its address rather than the binding — and the
                     // flag for that can only be asked for at creation.
                     .usage(VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-                            | (ctx.isRayTracingEnabled()
+                            | (ctx.isRayTracingCapable()
                             ? org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                             | org.lwjgl.vulkan.KHRAccelerationStructure
                                     .VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
@@ -10914,7 +11004,7 @@ final class VkTerrainRenderer {
                     .allocationSize(req.size())
                     .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(),
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
-            if (ctx.isRayTracingEnabled()) {
+            if (ctx.isRayTracingCapable()) {
                 alloc.pNext(org.lwjgl.vulkan.VkMemoryAllocateFlagsInfo.calloc(stack)
                         .sType(org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
                         .flags(org.lwjgl.vulkan.VK12.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
@@ -11047,7 +11137,17 @@ final class VkTerrainRenderer {
                 .allocationSize(req.size())
                 .memoryTypeIndex(findMemoryType(stack, req.memoryTypeBits(), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
         LongBuffer pMemory = stack.mallocLong(1);
-        check(vkAllocateMemory(device(), alloc, null, pMemory), "vkAllocateMemory(sampled)");
+        int allocRes = vkAllocateMemory(device(), alloc, null, pMemory);
+        if (allocRes == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            int fallbackType = findMemoryTypeOrNone(stack, req.memoryTypeBits(), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            if (fallbackType >= 0) {
+                LOGGER.warn("DEVICE_LOCAL vkAllocateMemory(sampled) hit OOM ({}x{}, {} bytes); falling back to host-visible memory",
+                        imgWidth, imgHeight, req.size());
+                alloc.memoryTypeIndex(fallbackType);
+                allocRes = vkAllocateMemory(device(), alloc, null, pMemory);
+            }
+        }
+        check(allocRes, "vkAllocateMemory(sampled)");
         long memory = pMemory.get(0);
         check(vkBindImageMemory(device(), image, memory, 0), "vkBindImageMemory(sampled)");
 

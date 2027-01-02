@@ -10,7 +10,7 @@ import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.WorldVertexBufferUploader;
 import net.minecraft.util.ResourceLocation;
 import net.vulkanmodnext.mixin.WorldRendererAccess;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 
 /**
  * Rain and snow, built by the game at the translucent layer and handed to
@@ -73,7 +73,7 @@ public final class WeatherHooks {
      *
      * @return how many batches were parked; zero when nothing was run
      */
-    static int capture(VkContext context, WorldRenderer renderer, RenderType layer,
+    static int capture(VulkanBridge context, WorldRenderer renderer, RenderType layer,
                        MatrixStack matrices, double viewX, double viewY, double viewZ) {
         // Without the patch that keeps the game from drawing them again,
         // taking them here would draw them twice; see PatchQuarantine.
@@ -180,7 +180,7 @@ public final class WeatherHooks {
         BufferBuilder builder = tessellator.getBuilder();
         builder.end();
         batches++;
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         int took = context == null ? -1
                 : Sprites.submitFinished(context, builder, slot, Sprites.DEFAULT_CUTOFF);
         if (took >= 0) {

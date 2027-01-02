@@ -175,7 +175,7 @@ const float REFRACT_REACH = 1.6;
  * costing the one it can. On a lake bed several blocks down this changes
  * nothing.
  */
-const float CREATURE_LIKELY_DEPTH = 3.0;
+const float CREATURE_LIKELY_DEPTH = 0.5;
 
 /*
  * WHY_NOT_WITH_RAY_QUERY
@@ -593,7 +593,8 @@ const float CUTOUT_STOPS = 0.34;
  * cast no traced shadow. Without their texture a ray sees a tuft of grass as
  * its whole square quad, and that square was the shadow it threw.
  */
-const uint SHADOW_CASTERS = 0x01u;
+const uint SHADOW_CASTERS_TERRAIN = 0x01u;
+const uint SHADOW_CASTERS = 0x09u; // terrain (0x01) + creatures (0x08)
 
 /**
  * A number that belongs to this quad and this pixel, and moves between frames.
@@ -623,7 +624,7 @@ float leafChance(uint primitive, vec2 pixel) {
  * Solid geometry never reaches the loop: it is marked opaque in the structure,
  * so the driver commits it without asking, exactly as before.
  */
-bool rayBlocked(vec3 from, vec3 direction, float start, float reach) {
+bool rayBlocked(vec3 from, vec3 direction, float start, float reach, uint mask) {
     rayQueryEXT query;
     // BLEND keeps the old, cheaper test, and that is a measurement rather than
     // a preference: the loop below costs the traced translucent pipeline 6% more
@@ -637,7 +638,7 @@ bool rayBlocked(vec3 from, vec3 direction, float start, float reach) {
     if (BLEND) {
         rayQueryInitializeEXT(query, terrainStructure,
                 gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
-                SHADOW_CASTERS, from, start, direction, reach);
+                mask, from, start, direction, reach);
         rayQueryProceedEXT(query);
         return rayQueryGetIntersectionTypeEXT(query, true)
                 != gl_RayQueryCommittedIntersectionNoneEXT;
@@ -647,7 +648,7 @@ bool rayBlocked(vec3 from, vec3 direction, float start, float reach) {
             // ray flag it overrules what each structure says about itself, so
             // with it set the loop below could never run.
             gl_RayFlagsTerminateOnFirstHitEXT,
-            SHADOW_CASTERS, from, start, direction, reach);
+            mask, from, start, direction, reach);
     // frame.world.z: one when this renderer's own colour target has room above
     // white in it, zero when it is eight bits a channel. What reads it is the
     // ceiling of the sun's highlight, which has to be two different numbers
@@ -831,7 +832,7 @@ float sunShadow(vec3 normal) {
             direction = normalize(direction + normal * (0.01 - below));
         }
     }
-    return rayBlocked(from, direction, 0.015, reach) ? frame.sun.w * fade : 0.0;
+    return rayBlocked(from, direction, 0.015, reach, SHADOW_CASTERS) ? frame.sun.w * fade : 0.0;
 #else
     return 0.0;
 #endif
@@ -858,7 +859,7 @@ float sunShadow(vec3 normal) {
  * standing in front of the light it emits, and a ray that reaches it finds it
  * and reports the torch as shadowing itself.
  */
-float lightBlocked(vec3 normal, vec3 toSource, float distance) {
+float lightBlocked(vec3 normal, vec3 toSource, float distance, int srcColorId, bool isEntityLight) {
 #ifdef RAY_QUERY
     // Guarded the way the directional term beside it already is: a source that
     // lands exactly on the fragment divides by nothing, and one NaN in a
@@ -897,11 +898,16 @@ float lightBlocked(vec3 normal, vec3 toSource, float distance) {
     // the ground, which is what the second term is for.
     vec3 from = vRelative + direction * 0.05
             + normal * (facing > 0.0 ? (0.02 + 0.14 * (1.0 - facing)) : 0.0);
-    // Stopping short of the source, and never inside half of the way: a torch
-    // is a piece of geometry standing in front of the light it emits, and a
-    // fixed margin that is right for a lamp across the room is most of the
-    // distance to one held in the hand.
-    return rayBlocked(from, direction, 0.02, max(travel - 0.5, travel * 0.5))
+    // Exact clearance for full-cube luminous blocks (lava, glowstone/lamp, sea lantern, portal)
+    // so they never self-shadow blocks directly touching them at any angle.
+    float margin = 0.5;
+    if (srcColorId == 1 || srcColorId == 2 || srcColorId == 3 || srcColorId == 4) {
+        margin = 0.5 / max(max(abs(direction.x), abs(direction.y)), max(abs(direction.z), 0.001)) + 0.04;
+    }
+    // Entity/held lights exclude creatures (0x08) so the player's own torso/legs never cast
+    // a giant shadow cone underneath them when flying with a held torch.
+    uint mask = isEntityLight ? SHADOW_CASTERS_TERRAIN : SHADOW_CASTERS;
+    return rayBlocked(from, direction, 0.02, max(travel - margin, travel * 0.25), mask)
             ? 1.0 : 0.0;
 #else
     return 0.0;
@@ -1201,7 +1207,8 @@ vec4 traceReflection(vec3 origin, vec3 dir) {
         if (t > REFLECT_REACH) {
             return vec4(0.0);
         }
-        if (onScreen.z > textureLod(sceneDepth, onScreen.xy, 0.0).r) {
+        float sampledDepth = textureLod(sceneDepth, onScreen.xy, 0.0).r;
+        if (sampledDepth < 0.9999 && onScreen.z > sampledDepth) {
             // Between the last step that was still in front of everything and
             // this one, which is behind something. Halving four times puts the
             // crossing within a sixteenth of a step, which at these sizes is
@@ -1212,20 +1219,25 @@ vec4 traceReflection(vec3 origin, vec3 dir) {
                 float mid = 0.5 * (near + far);
                 vec4 c = frame.mvp * vec4(origin + dir * mid, 1.0);
                 vec3 s = vec3(c.xy / c.w * 0.5 + 0.5, c.z / c.w);
-                if (s.z > textureLod(sceneDepth, s.xy, 0.0).r) {
+                float md = textureLod(sceneDepth, s.xy, 0.0).r;
+                if (md < 0.9999 && s.z > md) {
                     far = mid;
                     onScreen = s;
                 } else {
                     near = mid;
                 }
             }
+            float hitDepth = textureLod(sceneDepth, onScreen.xy, 0.0).r;
+            vec4 hitSample = textureLod(sceneColor, onScreen.xy, 0.0);
+            if (hitDepth >= 0.9999 || hitSample.a < 0.01) {
+                return vec4(0.0);
+            }
             // Faded out towards the edges of the picture, because that is where
             // the picture stops knowing. A reflection that ended in a hard line
             // along the edge of the screen would announce how it was made.
             // Behind it, but by how much. A ray that is a long way past the
             // surface never touched it — it went by, somewhere out of sight.
-            float behindBy = distanceOf(onScreen.z)
-                    - distanceOf(textureLod(sceneDepth, onScreen.xy, 0.0).r);
+            float behindBy = distanceOf(onScreen.z) - distanceOf(hitDepth);
             if (behindBy > REFLECT_THICKNESS) {
                 return vec4(0.0);
             }
@@ -1238,8 +1250,7 @@ vec4 traceReflection(vec3 origin, vec3 dir) {
             // nothing at the end of its rope.
             float reach = t / REFLECT_REACH;
             float trust = clamp(1.0 - reach * reach, 0.0, 1.0);
-            return vec4(sceneColorAt(onScreen.xy),
-                        edge.x * edge.y * trust * thick);
+            return vec4(hitSample.rgb, edge.x * edge.y * trust * thick);
         }
         lastMiss = t;
         t += step;
@@ -1567,7 +1578,8 @@ void main() {
         for (int i = 0; i < lightCount; ++i) {
             vec4 source = frame.lights[i];
             float d = length(source.xyz - vRelative);
-            if (source.w - d > 0.0) {
+            float srcLvl = float(int(floor(source.w)) & 31);
+            if (srcLvl - d > 0.0) {
                 nearest = min(nearest, d);
             }
         }
@@ -1577,13 +1589,24 @@ void main() {
         // sorted by where the camera stands.
         tracedCutoff = nearest * 1.6;
     }
+    bool flashlight = frame.eye.w > 0.5;
+    vec3 camFwd = flashlight ? normalize(vec3(frame.mvp[0].w, frame.mvp[1].w, frame.mvp[2].w)) : vec3(0.0);
+    vec3 coloredTintSum = vec3(0.0);
+    float coloredWeightSum = 0.0;
     for (int i = 0; i < lightCount; ++i) {
         vec4 source = frame.lights[i];
         vec3 toSource = source.xyz - vRelative;
         float distance = length(toSource);
+        int rawW = int(floor(source.w));
+        float srcLvl = float(rawW & 31);
+        int srcColorId = (rawW >> 5) & 7;
         // Vanilla propagates block light one level per block, so a source of
         // level L reaches L blocks. The same falloff, in a straight line.
-        float level = source.w - distance;
+        float level = srcLvl - distance;
+        if (flashlight && level > 0.0 && fract(source.w) > 0.20) {
+            float cosA = dot(-toSource / max(distance, 0.0001), camFwd);
+            level *= smoothstep(0.66, 0.90, cosA);
+        }
         if (directional > 0.0 && level > 0.0) {
             // A face turned away from a torch should not be lit by it as
             // brightly as one facing it. Vanilla cannot express this at all —
@@ -1615,12 +1638,25 @@ void main() {
             // where the light runs almost along the surface and the answer was
             // all or nothing across a pixel.
             float belief = clamp(0.35 + dot(normal, toSource / max(distance, 0.0001)), 0.0, 1.0);
-            level *= 1.0 - lightBlocked(normal, toSource, distance) * belief;
+            level *= 1.0 - lightBlocked(normal, toSource, distance, srcColorId, fract(source.w) > 0.05) * belief;
         }
         if (level > 0.0) {
             // The light map is sampled at (level * 16 + 8) / 256, which is the
             // texel centre of that row.
             tracedBlock = max(tracedBlock, (level * 16.0 + 8.0) / 256.0);
+            if (srcColorId != 0) {
+                vec3 tint = vec3(1.0);
+                if (srcColorId == 1) tint = vec3(1.08, 0.72, 0.50);      // lava
+                else if (srcColorId == 2) tint = vec3(1.04, 0.96, 0.76); // glowstone
+                else if (srcColorId == 3) tint = vec3(0.66, 0.98, 1.12); // sea lantern
+                else if (srcColorId == 4) tint = vec3(0.88, 0.56, 1.16); // portal
+                else if (srcColorId == 5) tint = vec3(1.16, 0.44, 0.40); // redstone
+                else if (srcColorId == 6) tint = vec3(0.46, 0.94, 1.14); // soul
+                else if (srcColorId == 7) tint = vec3(0.96, 0.98, 1.04); // end rod / beacon
+                float w = level * level;
+                coloredTintSum += tint * w;
+                coloredWeightSum += w;
+            }
         }
     }
     // What the game says, what the rays say, and how much to prefer the rays.
@@ -1632,6 +1668,10 @@ void main() {
     // beyond that range go dark — so which of the two wins is the player's to
     // choose and not ours.
     blockLight = max(blockLight * (1.0 - frame.lightShadow.y), tracedBlock);
+    // Luminous blocks (glowstone, sea lantern, lava) always keep their own full light level.
+    if (emits > 0.0) {
+        blockLight = max(blockLight, (emits * 240.0 + 8.0) / 256.0);
+    }
     // The sun's shadow, and it moves the sky light rather than multiplying the
     // result.
     //
@@ -1646,6 +1686,11 @@ void main() {
     float skyLight = vLight.y;
     skyLight = mix(skyLight, skyLight * frame.sunParams.y, sunShadow(normal));
     vec3 light = texture(lightmap, vec2(blockLight, skyLight)).rgb;
+    if (coloredWeightSum > 0.0 && emits <= 0.0) {
+        vec3 avgTint = coloredTintSum / coloredWeightSum;
+        float tintAmt = clamp(tracedBlock * 0.72, 0.0, 0.68) * (1.0 - skyLight * 0.55);
+        light *= mix(vec3(1.0), avgTint, tintAmt);
+    }
     vec3 shaded = tex.rgb * vColor.rgb * light * waveShade;
     // Added before the material view below rather than after it: the view that
     // paints the world by material is a diagnostic, and a diagnostic that has
@@ -1836,195 +1881,50 @@ void main() {
                 vec2 shifted = tiltedClip.w > 0.0001
                         ? clamp(tiltedClip.xy / tiltedClip.w * 0.5 + 0.5, vec2(0.0), vec2(1.0))
                         : uv;
-                // Only if what is there is really behind the water. A sample in
-                // front of it is something standing between the eye and the
-                // surface, and smearing that across the water is the artefact
-                // every refraction gets wrong first: a reed on the bank waving
-                // about inside the pond.
-                float behindDepth = textureLod(sceneDepth, shifted, 0.0).r;
-                if (behindDepth < here) {
-                    shifted = uv;
-                    // Re-read for the pixel actually being used now, not the
-                    // tilted one the check above was for. Only in the build
-                    // that goes on to use it — see the mix() a few lines
-                    // down, which is the one place this second sample pays
-                    // for itself.
-#ifndef RAY_QUERY
-                    behindDepth = textureLod(sceneDepth, uv, 0.0).r;
-#endif
-                }
-                vec3 behind = sceneColorAt(shifted);
-                // The bed, banded by the surface above it.
-                //
-                // Not a second pattern: `normal` is the wave normal by this
-                // point, so its horizontal part is the slope of the surface,
-                // and light passing through gathers where that slope is small
-                // and thins where it is large. Costs a dot, a couple of
-                // multiplies and no trigonometry at all — the waves were
-                // already evaluated for the shading above.
-                //
-                // It brightens rather than redistributing: the light taken out
-                // of the dark lines is not put back into the bright cells, so
-                // a bed with this on is a little brighter overall. That is the
-                // honest simplification here, and the reason the gain is under
-                // one.
-                //
-                // Not built into the tracing variant of this shader. See
-                // WHY_NOT_WITH_RAY_QUERY.
-#ifndef RAY_QUERY
-                // Waves are a condition rather than a nicety: the pattern is
-                // read out of the slope of the wave, so with the waves off
-                // there is no slope, no pattern, and all this would do is make
-                // the riverbed uniformly brighter.
-                if (frame.surface.y > 0.0 && frame.water.x > 0.0) {
-                    // Measured against the steepest slope this wave setting can
-                    // actually produce, which is the fix for the first version:
-                    // it compared the tilt against a fixed number, and at the
-                    // wave strengths anybody uses the surface never came near
-                    // it. Every fragment landed in the flat part of the curve,
-                    // the whole bed brightened by the same amount, and the
-                    // cells and dark lines that are the entire point of the
-                    // effect were a few per cent of contrast that nobody could
-                    // see. Now the pattern keeps its shape at any wave setting,
-                    // and the setting decides how the water moves rather than
-                    // whether this is visible at all.
-                    float reach = max(WAVE_SLOPE * frame.water.x, 1.0e-3);
-                    float tilted = clamp(length(normal.xz) * (CAUSTIC_EDGE / reach),
-                            0.0, 1.0);
-                    // Not named "flat": that is a storage qualifier here, and
-                    // the error it gives names the line after the one it is on.
-                    float level = 1.0 - tilted;
-                    behind *= 1.0 + frame.surface.y * CAUSTIC_GAIN * level * level;
-                }
-#endif
-                // Not built into the tracing variant, and measured rather
-                // than assumed: absorption and foam together cost the traced
-                // translucent pipeline 5.3% more code — the same pass, and
-                // very nearly the same figure, that lost the graphics device
-                // when the glint was added to it. Ice, caustics and the glint
-                // are all out of that variant for the same reason, and the
-                // settings screen says so rather than leaving a slider that
-                // appears to do nothing. See WHY_NOT_WITH_RAY_QUERY.
-#ifndef RAY_QUERY
-                // How much water the light came through, and what that does to
-                // it.
-                //
-                // This is the one thing a pond in this renderer never had, and
-                // it is the difference between water and a blue window: a
-                // puddle and an ocean were shaded identically, because nothing
-                // anywhere asked how deep the water was. Real water takes the
-                // long wavelengths out first — red goes within a metre or two,
-                // green survives further, blue further still — so shallow
-                // water shows the sand almost as it is and deep water is a
-                // colour of its own with nothing of the bed left in it.
-                //
-                // The thickness comes free: the depth of the bed was already
-                // sampled a few lines up, as `behindDepth`, to decide whether
-                // the refracted sample is really behind the surface, and the
-                // depth of the surface is `here`. The difference between
-                // them, in blocks, is how much water is in the way.
-                // Straight down through the surface, not along the refracted
-                // line. These differ by more than a nicety at a shore: the
-                // shift is taken from the wave normal, a flat-topped water
-                // block carries very nearly one normal across its whole face,
-                // so an entire block's worth of fragments shift together and
-                // either land on the bed or clear the shore altogether. When
-                // they clear it they read the far bank or the sky, the water
-                // is reported as hundreds of blocks thick, absorption
-                // saturates, and shallow water over sand comes out the colour
-                // of an ocean — in flat rectangles with block-straight edges,
-                // because the whole face flipped at once.
-                //
-                // The refracted sample is still the right thing to *look*
-                // through, and is kept for that. It is the wrong thing to
-                // measure with: how much water is above this bed is a question
-                // about the column under this pixel.
                 float straightDepth = textureLod(sceneDepth, uv, 0.0).r;
-                // Straight down, and now actually straight down.
-                //
-                // Both samples lie on one ray from the eye, so the bed is the
-                // surface point scaled along that ray — and the drop between
-                // them is the y of the difference, not its length. Taking the
-                // difference of the two linearised depths instead measured
-                // along the ray, which at a grazing angle is several times the
-                // depth of the water: the same shallows read as an ocean when
-                // looked at from across the pond and as a puddle from above,
-                // and absorption and foam both ride on this number.
-                float dHere = max(distanceOf(here), 1.0e-4);
-                float dBed = distanceOf(straightDepth);
-                float through = max((vRelative.y - frame.eye.y) * (1.0 - dBed / dHere), 0.0);
-                // Per block, and each channel its own. Not physical constants:
-                // the sea in this game is a handful of blocks deep, so the real
-                // ones would do nothing at all over that distance.
-                vec3 absorb = exp(-through * WATER_ABSORB);
-                behind = mix(WATER_DEEP * dot(behind, vec3(0.333)), behind, absorb);
-                // Foam where the water is shallow enough that the bed is nearly
-                // touching the surface, which along any shore is a band a
-                // couple of blocks wide. Rides on the same number: there is no
-                // test here for "is this the edge of the water", and there does
-                // not need to be, because the edge is where the water is
-                // thinnest.
-                // Driven by the refraction setting rather than one of its
-                // own: foam is a thing you see through the surface at the
-                // shore, so it lives and dies with seeing through the surface
-                // at all. `water.z` is not free — it carries the wave lattice.
-                if (frame.lightShadow.w > 0.0) {
-                    float shore = clamp(1.0 - through / FOAM_REACH, 0.0, 1.0);
-                    // Squared to keep it a band at the edge rather than a haze
-                    // over the whole shallows, and broken up by the same wave
-                    // slope the caustics use, so it moves with the surface
-                    // instead of lying on it like paint.
-                    float ripple = 0.6 + 0.4 * clamp(length(normal.xz) * 6.0, 0.0, 1.0);
-                    behind = mix(behind, vec3(1.0),
-                            shore * shore * ripple * frame.lightShadow.w * FOAM_MAX);
-                }
-#endif
-                // How far behind the surface this depth actually is. Trusted
-                // fully once there is real water between the two — a lake bed
-                // several blocks down — and faded out as that gap closes to
-                // nothing. See CREATURE_LIKELY_DEPTH: a creature under the
-                // surface and a shallow lake bed look identical to this pass,
-                // and only the second one is actually sitting in `behind`.
-                // Fading the forced opacity below over the gap, instead of
-                // forcing it outright, lets the game's own blend show
-                // whatever is really there the rest of the time.
-                //
-                // Not built into the tracing variant: it is one more sample
-                // and a smoothstep on the one pass already found to have no
-                // room left for exactly that kind of cost. There the old,
-                // unconditional opacity stays — a creature under the surface
-                // keeps being redrawn over there, same as before this fix.
-                // See WHY_NOT_WITH_RAY_QUERY.
+                vec4 straightSample = textureLod(sceneColor, uv, 0.0);
+                bool hasScene = straightDepth >= here && straightDepth < 0.9999
+                        && straightSample.a >= 0.01;
+                if (hasScene) {
+                    // Only if what is there is really behind the water and not sky/empty.
+                    float behindDepth = textureLod(sceneDepth, shifted, 0.0).r;
+                    vec4 behindSample = textureLod(sceneColor, shifted, 0.0);
+                    if (behindDepth < here || behindDepth >= 0.9999 || behindSample.a < 0.01) {
+                        behindSample = straightSample;
+                    }
+                    vec3 behind = behindSample.rgb;
 #ifndef RAY_QUERY
-                float trustBehind = smoothstep(0.0, CREATURE_LIKELY_DEPTH, through);
-#endif
-                // Exactly what the blend would have done, done here: the frame
-                // times what the water lets through, plus the water itself.
-#ifdef RAY_QUERY
-                shaded = shaded * alpha + behind * (1.0 - alpha);
-                alpha = 1.0;
+                    if (frame.surface.y > 0.0 && frame.water.x > 0.0) {
+                        float reach = max(WAVE_SLOPE * frame.water.x, 1.0e-3);
+                        float tilted = clamp(length(normal.xz) * (CAUSTIC_EDGE / reach),
+                                0.0, 1.0);
+                        float level = 1.0 - tilted;
+                        behind *= 1.0 + frame.surface.y * CAUSTIC_GAIN * level * level;
+                    }
+                    float dHere = max(distanceOf(here), 1.0e-4);
+                    float dBed = distanceOf(straightDepth);
+                    float through = max((vRelative.y - frame.eye.y) * (1.0 - dBed / dHere), 0.0);
+                    vec3 absorb = exp(-through * WATER_ABSORB);
+                    behind = mix(WATER_DEEP * dot(behind, vec3(0.333)), behind, absorb);
+                    if (frame.lightShadow.w > 0.0) {
+                        float shore = clamp(1.0 - through / FOAM_REACH, 0.0, 1.0);
+                        float ripple = 0.6 + 0.4 * clamp(length(normal.xz) * 6.0, 0.0, 1.0);
+                        behind = mix(behind, vec3(1.0),
+                                shore * shore * ripple * frame.lightShadow.w * FOAM_MAX);
+                    }
+                    float trustBehind = smoothstep(0.0, CREATURE_LIKELY_DEPTH, through);
+                    float edgeAlpha = alpha * smoothstep(0.0, 0.5, through);
+                    vec3 refracted = shaded * edgeAlpha + behind * (1.0 - edgeAlpha);
+                    // Interpolate in premultiplied space so the final outColor = vec4(shaded * alpha, alpha)
+                    // does not double-darken refracted pixels when trustBehind is between 0 and 1.
+                    float outAlpha = mix(alpha, 1.0, trustBehind);
+                    shaded = mix(shaded * alpha, refracted, trustBehind) / max(outAlpha, 1.0e-4);
+                    alpha = outAlpha;
 #else
-                // Mixed in only as far as the sample is believed, which is the
-                // same measure that decides the opacity two lines down.
-                //
-                // Both lines are about one thing — whether what the refraction
-                // fetched is really the bed — and only one of them was asking.
-                // The opacity was let down where something stands close under
-                // the surface, so the game's own blend could show what is
-                // really there; and then the colour underneath it was mixed
-                // with the fetched sample anyway, unconditionally. That sample
-                // comes from a copy of the world taken before the game draws a
-                // single creature, so a villager standing in the shallows was
-                // being painted a third of the way towards the sand it is
-                // standing on, however far the opacity was let down for it.
-                // The water's own tint thins out over the last half block of
-                // depth, so a shore has no hard line of tint; the foam still
-                // marks it.
-                float edgeAlpha = alpha * smoothstep(0.0, 0.5, through);
-                vec3 refracted = shaded * edgeAlpha + behind * (1.0 - edgeAlpha);
-                shaded = mix(shaded, refracted, trustBehind);
-                alpha = mix(alpha, 1.0, trustBehind);
+                    shaded = shaded * alpha + behind * (1.0 - alpha);
+                    alpha = 1.0;
 #endif
+                }
             }
         }
         // Ice, which has carried a material tag since this pass was written
@@ -2073,7 +1973,8 @@ void main() {
         // to run — and on the preset this was last looked at on, screen
         // reflections are at zero, so it could only ever have been the second.
         bool mirrorView = frame.screenMirror.y > 0.5;
-        if ((water > 0.0 || mirrorView) && material == MATERIAL_WATER) {
+        if ((water > 0.0 || mirrorView) && material == MATERIAL_WATER
+                && (normal.y > 0.9 || mirrorView)) {
             float mirror = fresnel(mirrorNormal) * water;
             // Worked out before the march rather than inside it, because the
             // sky is the answer whether or not the march ever runs.

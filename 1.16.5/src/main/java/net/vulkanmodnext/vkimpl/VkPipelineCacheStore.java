@@ -67,7 +67,7 @@ final class VkPipelineCacheStore {
     long create(VkDevice device, String path) {
         this.file = path == null || path.isEmpty() ? null : new File(path);
         ByteBuffer seed = read();
-        try (MemoryStack stack = net.vulkanmodnext.VkStack.push()) {
+        try (MemoryStack stack = VkStack.push()) {
             VkPipelineCacheCreateInfo info = VkPipelineCacheCreateInfo.callocStack(stack)
                     .sType(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
             if (seed != null) {
@@ -132,7 +132,7 @@ final class VkPipelineCacheStore {
         if (file == null) {
             return;
         }
-        try (MemoryStack stack = net.vulkanmodnext.VkStack.push()) {
+        try (MemoryStack stack = VkStack.push()) {
             PointerBuffer size = stack.mallocPointer(1);
             if (vkGetPipelineCacheData(device, handle, size, null) != VK_SUCCESS) {
                 return;

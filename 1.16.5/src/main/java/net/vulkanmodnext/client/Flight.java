@@ -796,7 +796,7 @@ public final class Flight {
         VulkanModNext.LOGGER.info("Flight {} {}", TAG, CpuSavings.stats());
         VulkanModNext.LOGGER.info("Flight {} {}", TAG, EntityGeometry.stats());
         VulkanModNext.LOGGER.info("Flight {} {}", TAG, EntityCapture.stats());
-        net.vulkanmodnext.vkimpl.VkContext context = VulkanStartup.context();
+        net.vulkanmodnext.VulkanBridge context = VulkanStartup.context();
         if (context != null) {
             VulkanModNext.LOGGER.info("Flight {} terrain:\n{}", TAG, context.terrainDiagnostics());
         }

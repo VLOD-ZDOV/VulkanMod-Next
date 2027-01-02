@@ -12,6 +12,7 @@ import net.minecraft.util.EnumFacing;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import org.lwjgl.util.vector.Vector3f;
+import net.vulkanmodnext.client.GridSlot;
 import net.vulkanmodnext.client.RenderInfo;
 import net.vulkanmodnext.client.SectionIndex;
 import net.vulkanmodnext.client.SeedFacings;
@@ -25,7 +26,9 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -248,8 +251,18 @@ public abstract class OwnVisibilityWalkMixin implements SectionIndex {
             // that case is a different algorithm, so it keeps the frame.
             return false;
         }
-        if (!vulkanmodnext$walk.begin(grid.vulkanmodnext$countX(), grid.vulkanmodnext$countY(),
-                grid.vulkanmodnext$countZ(), chunks.length)) {
+        BlockPos origin = start.getPosition();
+        int countX = grid.vulkanmodnext$countX();
+        int countY = grid.vulkanmodnext$countY();
+        int countZ = grid.vulkanmodnext$countZ();
+        int minSectionY = 0;
+        int startSlot = ((GridSlot) start).vulkanmodnext$gridSlot();
+        if (startSlot >= 0 && countX > 0 && countY > 0) {
+            // Support extended-height worlds (e.g. y=-64..319) where slotY = (y >> 4) - minSectionY.
+            int actualSlotY = (startSlot / countX) % countY;
+            minSectionY = (origin.getY() >> 4) - actualSlotY;
+        }
+        if (!vulkanmodnext$walk.begin(countX, countY, countZ, chunks.length, minSectionY)) {
             return false;
         }
 
@@ -279,7 +292,6 @@ public abstract class OwnVisibilityWalkMixin implements SectionIndex {
             many = false;
         }
 
-        BlockPos origin = start.getPosition();
         int slot = vulkanmodnext$walk.slotOf(origin.getX(), origin.getY(), origin.getZ());
         if (slot < 0 || vulkanmodnext$walk.seed(self, start, slot,
                 origin.getX(), origin.getY(), origin.getZ()) == null) {
@@ -292,5 +304,15 @@ public abstract class OwnVisibilityWalkMixin implements SectionIndex {
         int playerZ = MathHelper.floor(z / 16.0D) * 16;
         return vulkanmodnext$walk.iterate(self, chunks, (Frustum) camera, vulkanmodnext$visible,
                 playerX, playerZ, renderDistanceChunks, many);
+    }
+
+    @Inject(method = "loadRenderers", at = @At("RETURN"))
+    private void vulkanmodnext$clearStaleInfos(CallbackInfo ci) {
+        // loadRenderers() deletes the old ViewFrustum (setting world = null on old RenderChunks);
+        // clear cached visible lists immediately so no deleted chunk can ever be queued for rebuild.
+        if (this.renderInfos != null) {
+            this.renderInfos.clear();
+        }
+        this.vulkanmodnext$visible.clear();
     }
 }

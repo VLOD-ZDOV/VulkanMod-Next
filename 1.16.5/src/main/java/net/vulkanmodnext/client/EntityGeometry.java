@@ -14,7 +14,7 @@ import net.vulkanmodnext.mixin.RenderStateAccess;
 import net.vulkanmodnext.mixin.RenderTypeAccess;
 import net.vulkanmodnext.mixin.RenderTypeStateAccess;
 import net.vulkanmodnext.mixin.TextureStateAccess;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 import org.lwjgl.BufferUtils;
 
 import java.nio.ByteBuffer;
@@ -291,7 +291,7 @@ public final class EntityGeometry {
         if (!VulkanConfig.on("vulkanTranslucent")) {
             return "the translucent layer is left to the game (vulkanTranslucent off)";
         }
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         if (context == null || !context.drawsSprites()) {
             return "the renderer has no sprite pass on this machine";
         }
@@ -355,7 +355,7 @@ public final class EntityGeometry {
         }
         Batch batch = batchFor(glTexture, overlayColour(overlay), cutoff);
         if (batch.slot == 0) {
-            VkContext context = VulkanStartup.context();
+            VulkanBridge context = VulkanStartup.context();
             int slot = context == null ? 0 : context.spriteSlotForTexture(glTexture);
             batch.slot = slot > 0 ? slot : -1;
         }
@@ -611,7 +611,7 @@ public final class EntityGeometry {
             lastBatches = 0;
             return;
         }
-        VkContext context = VulkanStartup.context();
+        VulkanBridge context = VulkanStartup.context();
         int batches = 0;
         int quads = 0;
         for (int i = 0; i < BATCHES.size(); i++) {

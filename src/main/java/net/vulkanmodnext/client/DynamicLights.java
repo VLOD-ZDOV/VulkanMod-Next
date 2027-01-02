@@ -182,14 +182,19 @@ public final class DynamicLights {
             if (distSq > radiusSq) {
                 continue;
             }
-            int level = lightLevel(entity);
-            if (level <= 0) {
+            int packed = lightLevel(entity);
+            if ((packed & 31) <= 0) {
                 continue;
             }
-            // Entity positions are at the feet; a carried light belongs at
-            // roughly eye height, and a dropped one just above the ground.
-            double lift = entity instanceof EntityItem ? 0.2 : entity.getEyeHeight() * 0.75;
-            offer((float) dx, (float) (dy + lift), (float) dz, level, distSq);
+            // Entity positions are at the feet; a carried light belongs near shoulder/hand height
+            // (0.90 of eye height for the local player keeps it above the waterline when wading).
+            boolean isViewer = (entity == mc.getRenderViewEntity());
+            double lift = entity instanceof EntityItem ? 0.2
+                    : entity.getEyeHeight() * (isViewer ? 0.90 : 0.75);
+            // Fractional tag in .w: 0.25 = local player held light (works in 1st & 3rd person),
+            // 0.125 = other entity light, 0.0 = static block light. Bits 5..7 carry colorId.
+            float taggedLevel = packed + (isViewer ? 0.25f : 0.125f);
+            offer((float) dx, (float) (dy + lift), (float) dz, taggedLevel, distSq);
         }
         // The blocks that emit light, offered the same way and after the
         // moving sources — so where the list is full, the nearest survive
@@ -209,7 +214,7 @@ public final class DynamicLights {
             float bx = blocks[base];
             float by = blocks[base + 1];
             float bz = blocks[base + 2];
-            offer(bx, by, bz, (int) blocks[base + 3], bx * bx + by * by + bz * bz);
+            offer(bx, by, bz, blocks[base + 3], bx * bx + by * by + bz * bz);
         }
         gathered += count;
     }
@@ -221,7 +226,7 @@ public final class DynamicLights {
      * as the world's own lists are reordered; the nearest are what a surface
      * can actually see.
      */
-    private static void offer(float dx, float dy, float dz, int level, double distSq) {
+    private static void offer(float dx, float dy, float dz, float level, double distSq) {
         int slot;
         if (count < MAX_LIGHTS) {
             slot = count++;
@@ -273,7 +278,7 @@ public final class DynamicLights {
         boolean pt = VulkanConfig.isPathTracing();
         for (int i = 0; i < count; i++) {
             int base = i * 4;
-            float srcLevel = LIGHTS[base + 3];
+            float srcLevel = ((int) LIGHTS[base + 3]) & 31;
             float maxReach = pt ? Math.min(srcLevel, 11.5f) : (srcLevel - best);
             if (maxReach <= 0.0f) {
                 continue;
@@ -348,32 +353,23 @@ public final class DynamicLights {
         }
         if (entity instanceof EntityLivingBase) {
             EntityLivingBase living = (EntityLivingBase) entity;
-            return Math.max(stackLight(living.getHeldItemMainhand()),
-                    stackLight(living.getHeldItemOffhand()));
+            int main = stackLight(living.getHeldItemMainhand());
+            int off = stackLight(living.getHeldItemOffhand());
+            return (main & 31) >= (off & 31) ? main : off;
         }
         return 0;
     }
 
     /**
-     * How much light the block form of an item gives off.
-     *
-     * Deliberately the block's own value rather than a table of special cases:
-     * a modded glowing block carried in the hand then lights the way without
-     * this having to know it exists.
+     * How much light the block form of an item gives off, packed as (colorId << 5) | level.
      */
     private static int stackLight(ItemStack stack) {
         if (stack == null || stack.isEmpty()) {
             return 0;
         }
         Item item = stack.getItem();
-        // Two things that plainly glow and are not blocks, so asking the block
-        // registry about them returns air. A named list is what the rule below
-        // was written to avoid, and it stays as short as it can be: everything
-        // that has a block form is still answered by the block itself, modded
-        // or not. Redstone blocks and enchantment tables are not here because
-        // they give off no light in this game either — that one is not a gap.
         if (item == net.minecraft.init.Items.LAVA_BUCKET) {
-            return 15;
+            return (1 << 5) | 15;
         }
         if (item == net.minecraft.init.Items.BLAZE_ROD) {
             return 10;
@@ -383,10 +379,12 @@ public final class DynamicLights {
             return 0;
         }
         try {
-            return block.getDefaultState().getLightValue();
+            int lv = block.getDefaultState().getLightValue();
+            if (lv <= 0) {
+                return 0;
+            }
+            return (BlockLightSources.colorOf(block) << 5) | (lv & 31);
         } catch (Throwable t) {
-            // A block that cannot describe its own default state is not worth
-            // failing a frame over.
             return 0;
         }
     }

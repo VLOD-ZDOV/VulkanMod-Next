@@ -491,10 +491,12 @@ public final class MaterialRuns {
             return PLANT;
         }
         if (material == Material.GLASS) {
-            return GLASS;
+            // Glowstone, sea lantern, and modded solid blocks use Material.GLASS for sound/tool
+            // behaviour; only non-opaque blocks are actually refractive glass.
+            return state.canOcclude() ? PLAIN : GLASS;
         }
         if (material == Material.ICE || material == Material.ICE_SOLID) {
-            return ICE;
+            return state.canOcclude() ? PLAIN : ICE;
         }
         return PLAIN;
     }

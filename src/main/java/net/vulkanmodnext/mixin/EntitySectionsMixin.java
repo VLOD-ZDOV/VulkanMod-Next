@@ -204,7 +204,9 @@ public abstract class EntitySectionsMixin {
             RenderInfo info = (RenderInfo) full.get(i);
             BlockPos position = info.vulkanmodnext$chunk().getPosition();
             Chunk chunk = world.getChunk(position);
-            if (chunk.getEntityLists()[position.getY() >> 4].isEmpty()) {
+            int sectionY = position.getY() >> 4;
+            net.minecraft.util.ClassInheritanceMultiMap<?>[] lists = chunk.getEntityLists();
+            if (sectionY < 0 || sectionY >= lists.length || lists[sectionY].isEmpty()) {
                 continue;
             }
             expected++;

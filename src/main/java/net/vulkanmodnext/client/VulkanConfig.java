@@ -739,6 +739,7 @@ public final class VulkanConfig {
     private static boolean ptClouds = true;
     private static int ptStyle = 0;
     private static boolean ptNasaMode = false;
+    private static int ptRenderScale = 100;
     private static boolean entityCapture = DEF_ENTITY_CAPTURE;
     private static int sunShadows = DEF_SUN_SHADOWS;
     private static int shadowSoftness = DEF_SHADOW_SOFTNESS;
@@ -790,6 +791,7 @@ public final class VulkanConfig {
     private static boolean frameGraph = DEF_FRAME_GRAPH;
     private static int frameGraphInterval = DEF_FRAME_GRAPH_INTERVAL;
     private static boolean dynamicLights = DEF_DYNAMIC_LIGHTS;
+    private static boolean heldFlashlight = false;
     private static int dynamicLightDistance = DEF_DYNAMIC_LIGHT_DISTANCE;
     private static volatile boolean dropVanillaBuffers = DEF_DROP_VANILLA_BUFFERS;
     private static boolean extremeRenderDistance = DEF_EXTREME_RENDER_DISTANCE;
@@ -973,7 +975,7 @@ public final class VulkanConfig {
                 DEF_ATLAS_PIXELS_SEEN, 0, 65536,
                 "Remembered, not set: how many pixels across the block atlas was last time. "
                         + "Packed chunk vertices turn themselves off for a pack whose atlas is "
-                        + "larger than 8192, and this is how they know before the pack has "
+                        + "larger than 1024, and this is how they know before the pack has "
                         + "loaded. Zero means no atlas has been seen yet.");
         groupFacings = config.getBoolean("groupQuadFacings", CATEGORY_OPTIMIZATION,
                 DEF_GROUP_FACINGS,
@@ -1530,6 +1532,8 @@ public final class VulkanConfig {
                 "Path Tracing visual style: 0=Natural, 1=Golden Hour, 2=SEUS PTGI, 3=Complementary, 4=BSL Soft.");
         ptNasaMode = config.getBoolean("ptNasaMode", CATEGORY_ADVANCED, false,
                 "I have NASA PC: maxes out Path Tracing quality with 2 SPP, 6 full bounces without Russian Roulette, 6-octave clouds, 192-block RT reach, and 48-block light search.");
+        ptRenderScale = config.getInt("ptRenderScale", CATEGORY_ADVANCED, 100, 50, 100,
+                "Internal resolution scale for Full Path Tracing (50% to 100%) with CAS sharpening upscale.");
         vulkanDevice = config.getInt("vulkanDevice", CATEGORY_ADVANCED, DEF_VULKAN_DEVICE, -1, 7,
                 "Which GPU Vulkan renders on, by the number the log gives it. -1 chooses "
                         + "automatically, and automatic means the card OpenGL is already running "
@@ -1552,6 +1556,9 @@ public final class VulkanConfig {
                         + "because rebuilding chunks is what the frame is already waiting on when "
                         + "you move. It lights terrain only: entities and anything else OpenGL "
                         + "still draws are unaffected.");
+        heldFlashlight = config.getBoolean("heldFlashlight", CATEGORY_GENERAL, false,
+                "Focus a light source held in your hand into a forward flashlight beam instead "
+                        + "of lighting evenly in every direction.");
         dynamicLightDistance = config.getInt("dynamicLightDistance", CATEGORY_GENERAL,
                 DEF_DYNAMIC_LIGHT_DISTANCE, 1, 200,
                 "How far away a light source may be and still be drawn, in blocks. This is not how "
@@ -1798,7 +1805,17 @@ public final class VulkanConfig {
         setVulkanParticles(DEF_VULKAN_PARTICLES);
         setVulkanWeather(DEF_VULKAN_WEATHER);
         setVulkanDevice(DEF_VULKAN_DEVICE);
-        setRayTracing(DEF_RAY_TRACING);
+        // Keep Terrain Acceleration Structures (rayTracing) untouched on Reset/Stable preset
+        // just like all other presets do; reset only Full Path Tracing and its tunables.
+        setPtNasaMode(false);
+        setPathTracing(false);
+        setPathTracingBounces(2);
+        setPtExposure(100);
+        setPtGiStrength(100);
+        setPtDenoiser(true);
+        setPtClouds(true);
+        setPtStyle(0);
+        setPtRenderScale(100);
         setEntityCapture(DEF_ENTITY_CAPTURE);
         setSunShadows(DEF_SUN_SHADOWS);
         setShadowSoftness(DEF_SHADOW_SOFTNESS);
@@ -2638,6 +2655,16 @@ public final class VulkanConfig {
     public static void setRayTracing(boolean value) {
         rayTracing = value;
         store(CATEGORY_ADVANCED, "rayTracing", value);
+        if (!value) {
+            if (ptNasaMode) {
+                ptNasaMode = false;
+                store(CATEGORY_ADVANCED, "ptNasaMode", false);
+            }
+            if (pathTracing) {
+                pathTracing = false;
+                store(CATEGORY_ADVANCED, "pathTracing", false);
+            }
+        }
         applySystemProperties();
     }
 
@@ -2648,6 +2675,13 @@ public final class VulkanConfig {
     public static void setPathTracing(boolean value) {
         pathTracing = value;
         store(CATEGORY_ADVANCED, "pathTracing", value);
+        if (value && !rayTracing) {
+            rayTracing = true;
+            store(CATEGORY_ADVANCED, "rayTracing", true);
+        } else if (!value && ptNasaMode) {
+            ptNasaMode = false;
+            store(CATEGORY_ADVANCED, "ptNasaMode", false);
+        }
         applySystemProperties();
     }
 
@@ -2725,6 +2759,7 @@ public final class VulkanConfig {
             setPtDenoiser(true);
             setPtClouds(true);
             setPtGiStrength(125);
+            setPtRenderScale(100);
             setRayTracingRadius(192);
             setBlockLightRadius(48);
         } else {
@@ -2739,6 +2774,16 @@ public final class VulkanConfig {
             }
             applySystemProperties();
         }
+    }
+
+    public static int getPtRenderScale() {
+        return ptRenderScale;
+    }
+
+    public static void setPtRenderScale(int value) {
+        ptRenderScale = value < 50 ? 50 : (value > 100 ? 100 : value);
+        store(CATEGORY_ADVANCED, "ptRenderScale", ptRenderScale);
+        applySystemProperties();
     }
 
     public static int getVulkanDevice() {
@@ -2905,6 +2950,16 @@ public final class VulkanConfig {
     public static void setDynamicLights(boolean value) {
         dynamicLights = value;
         store(CATEGORY_GENERAL, "dynamicLights", value);
+        applySystemProperties();
+    }
+
+    public static boolean isHeldFlashlight() {
+        return heldFlashlight;
+    }
+
+    public static void setHeldFlashlight(boolean value) {
+        heldFlashlight = value;
+        store(CATEGORY_GENERAL, "heldFlashlight", value);
         applySystemProperties();
     }
 
@@ -3174,6 +3229,8 @@ public final class VulkanConfig {
         publish("vulkanmodnext.ptClouds", Boolean.toString(ptClouds));
         publish("vulkanmodnext.ptStyle", Integer.toString(ptStyle));
         publish("vulkanmodnext.ptNasaMode", Boolean.toString(ptNasaMode));
+        publish("vulkanmodnext.ptRenderScale", Integer.toString(ptRenderScale));
+        publish("vulkanmodnext.heldFlashlight", Boolean.toString(heldFlashlight));
         // Read once, when the renderer's own classes load, and never again —
         // see DEF_COMPACT_VERTICES for why it cannot be moved after that.
         publish("vulkanmodnext.compactVertices", Boolean.toString(compactVertices));
@@ -3441,7 +3498,7 @@ public final class VulkanConfig {
         }
         atlasPixelsSeen = seen;
         store(CATEGORY_ADVANCED, "atlasPixelsSeen", seen);
-        if (seen > 8192 && compactVertices) {
+        if (seen > 1024 && compactVertices) {
             net.vulkanmodnext.VulkanModNext.LOGGER.info("The block atlas is {} pixels across; packed chunk vertices "
                     + "will stay off for this pack from the next start", seen);
         }

@@ -10,7 +10,7 @@ import net.minecraft.inventory.container.PlayerContainer;
 import net.minecraft.util.ResourceLocation;
 import net.vulkanmodnext.VulkanModNext;
 import net.vulkanmodnext.mixin.BufferBuilderAccess;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 
 import java.nio.ByteBuffer;
 
@@ -78,7 +78,7 @@ public final class Sprites {
      * a shader of its own; pulling two of the three into our pass would feed
      * that shader targets with holes in them.
      */
-    static boolean usable(VkContext context, boolean enabledInSettings) {
+    static boolean usable(VulkanBridge context, boolean enabledInSettings) {
         return enabledInSettings && !broken && sheetsReady && context != null
                 && !Minecraft.useShaderTransparency() && context.drawsSprites();
     }
@@ -95,7 +95,7 @@ public final class Sprites {
      * makes the renderer forget every sheet, and a resource reload hands out
      * new names.
      */
-    static void syncSheets(VkContext context) {
+    static void syncSheets(VulkanBridge context) {
         sheetsReady = false;
         if (broken || context == null
                 || !(VulkanConfig.on("vulkanParticles") || VulkanConfig.on("vulkanWeather"))
@@ -151,7 +151,7 @@ public final class Sprites {
      * @return the vertices Vulkan took, the builder then emptied; or -1 when it
      *         did not, the builder then untouched
      */
-    static int submitFinished(VkContext context, BufferBuilder builder, int slot, float cutoff) {
+    static int submitFinished(VulkanBridge context, BufferBuilder builder, int slot, float cutoff) {
         BufferBuilderAccess access = (BufferBuilderAccess) builder;
         java.util.List<BufferBuilder.DrawState> states = access.vulkanmodnext$drawStates();
         int next = access.vulkanmodnext$nextDrawState();

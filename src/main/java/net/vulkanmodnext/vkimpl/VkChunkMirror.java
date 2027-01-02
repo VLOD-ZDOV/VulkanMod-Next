@@ -559,7 +559,7 @@ final class VkChunkMirror {
 
     VkChunkMirror(VulkanContextImpl ctx) {
         this.ctx = ctx;
-        this.rayTracing = ctx.isRayTracingEnabled();
+        this.rayTracing = ctx.isRayTracingCapable();
     }
 
     private VkDevice device() {
@@ -814,23 +814,20 @@ final class VkChunkMirror {
         if (slot < 0) {
             return;
         }
-        boolean[] flags = slotGroupable;
-        if (slot >= flags.length) {
-            synchronized (workerLock) {
-                flags = slotGroupable;
-                if (slot >= flags.length) {
-                    int length = flags.length;
-                    while (slot >= length) {
-                        length *= 2;
-                    }
-                    boolean[] grown = new boolean[length];
-                    System.arraycopy(flags, 0, grown, 0, flags.length);
-                    slotGroupable = grown;
-                    flags = grown;
+        synchronized (workerLock) {
+            boolean[] flags = slotGroupable;
+            if (slot >= flags.length) {
+                int length = flags.length;
+                while (slot >= length) {
+                    length *= 2;
                 }
+                boolean[] grown = new boolean[length];
+                System.arraycopy(flags, 0, grown, 0, flags.length);
+                slotGroupable = grown;
+                flags = grown;
             }
+            flags[slot] = !translucent;
         }
-        flags[slot] = !translucent;
     }
 
     private boolean groupingWanted(int slot) {
@@ -1008,34 +1005,24 @@ final class VkChunkMirror {
     private long takeStagedGrouped(int slot, int size, Entry entry) {
         carriedVertices = 0;
         synchronized (workerLock) {
-            Staged record = staged.get(slot);
-            if (record != null && record.size == size) {
-                entry.grouped = record.grouped;
-                if (record.grouped) {
-                    System.arraycopy(record.shelves, 0, entry.shelves, 0, VertexLayout.DRAW_TABLES);
-                }
-                if (record.materialVertices > 0) {
-                    if (carriedMaterial.length < record.materialVertices) {
-                        carriedMaterial = new byte[Integer.highestOneBit(
-                                record.materialVertices) * 2];
-                    }
-                    System.arraycopy(record.material, 0, carriedMaterial, 0,
-                            record.materialVertices);
-                    carriedVertices = record.materialVertices;
-                }
+            Staged record = staged.remove(slot);
+            if (record == null || record.size != size) {
+                return -1L;
             }
-        }
-        return takeStaged(slot, size);
-    }
-
-    /** The staged copy for this slot if it still matches, else -1. */
-    private long takeStaged(int slot, int size) {
-        synchronized (workerLock) {
-            Staged entry = staged.remove(slot);
-            // A size mismatch means the chunk was rebuilt again after staging.
-            // Writing newer bytes into a range measured for the older upload
-            // would overrun it, so that one goes the ordinary way.
-            return entry != null && entry.size == size ? entry.srcOffset : -1L;
+            entry.grouped = record.grouped;
+            if (record.grouped) {
+                System.arraycopy(record.shelves, 0, entry.shelves, 0, VertexLayout.DRAW_TABLES);
+            }
+            if (record.materialVertices > 0) {
+                if (carriedMaterial.length < record.materialVertices) {
+                    carriedMaterial = new byte[Integer.highestOneBit(
+                            record.materialVertices) * 2];
+                }
+                System.arraycopy(record.material, 0, carriedMaterial, 0,
+                        record.materialVertices);
+                carriedVertices = record.materialVertices;
+            }
+            return record.srcOffset;
         }
     }
 
@@ -1113,13 +1100,15 @@ final class VkChunkMirror {
                                 carriedVertices);
                     }
                 }
-            } else if (materials) {
-                // The geometry is already in the ring's builder region, which
-                // this cannot disturb: it only ever rewinds the render thread's
-                // own half.
-                materialSrc = allocateStagingRange(vertexCount);
+                queueCopy(src, entry.offset, size);
+            } else {
+                // Queue the worker-staged geometry copy BEFORE allocating material staging so
+                // any staging ring wrap flushes and completes src before resetting workerHead.
+                queueCopy(src, entry.offset, size);
+                if (materials) {
+                    materialSrc = allocateStagingRange(vertexCount);
+                }
             }
-            queueCopy(src, entry.offset, size);
             if (materials) {
                 writeCarriedOrRuns(slot, vertexCount, stagingMappedAddress + materialSrc);
                 queueMaterialCopy(materialSrc, entry.offset / VertexLayout.stride(), vertexCount);
@@ -1189,14 +1178,14 @@ final class VkChunkMirror {
             return;
         }
         boolean hasCopies = pendingCopyCount != 0 || pendingMaterialCopyCount != 0;
-        boolean rtEnabled = ctx.isRayTracingEnabled();
+        boolean rtBarrier = ctx.isRayTracingCapable();
         try (MemoryStack stack = stackPush()) {
             if (hasCopies) {
                 // Previous frames submitted earlier on this queue may still be
                 // fetching vertex/material data from offsets reused in place
                 // (vertex input, BLAS builds, and PT compute BDA reads).
                 int srcStages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-                if (rtEnabled) {
+                if (rtBarrier) {
                     srcStages |= KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
                     if (ctx.isComputeCapable()) {
                         srcStages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
@@ -1208,7 +1197,7 @@ final class VkChunkMirror {
             emitPendingCopies();
             int dstStages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
             int dstAccess = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-            if (rtEnabled) {
+            if (rtBarrier) {
                 dstStages |= KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
                 dstAccess |= VK_ACCESS_SHADER_READ_BIT;
                 if (ctx.isComputeCapable()) {
@@ -2123,7 +2112,7 @@ final class VkChunkMirror {
         try (MemoryStack stack = stackPush()) {
             int matUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
                     | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-            boolean matBda = ctx.isRayTracingEnabled();
+            boolean matBda = ctx.isRayTracingCapable();
             if (matBda) {
                 matUsage |= org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
             }
@@ -2156,10 +2145,18 @@ final class VkChunkMirror {
                         || allocated == VK_ERROR_OUT_OF_HOST_MEMORY) {
                     vkDestroyBuffer(device(), grown, null);
                     materialFull = true;
+                    // Drop the undersized buffer instead of letting raster/PT read past its end
+                    // once geometryBuffer grows beyond materialCapacity.
+                    if (oldBuffer != 0) {
+                        retiredBuffers.add(new RetiredBuffer(oldBuffer, oldMemory, frameStamp));
+                        materialBuffer = 0;
+                        materialMemory = 0;
+                        materialCapacity = 0;
+                    }
                     if (!materialFullSaid) {
                         materialFullSaid = true;
-                        LOGGER.warn("Unable to allocate {} KiB for chunk material buffer; staying at {} KiB",
-                                required / 1024L, materialCapacity / 1024L);
+                        LOGGER.warn("Unable to allocate {} KiB for chunk material buffer; disabling chunk materials for this session",
+                                required / 1024L);
                     }
                     return;
                 }

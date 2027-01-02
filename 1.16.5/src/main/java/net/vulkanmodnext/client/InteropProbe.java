@@ -1,7 +1,7 @@
 package net.vulkanmodnext.client;
 
 import net.vulkanmodnext.VulkanModNext;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.system.MemoryUtil;
 
@@ -47,7 +47,7 @@ public final class InteropProbe {
     private InteropProbe() {
     }
 
-    public static void verify(VkContext context) {
+    public static void verify(VulkanBridge context) {
         if (!context.initInterop(SIZE, SIZE)) {
             VulkanModNext.LOGGER.warn("Interop: the shared image could not be created, so nothing "
                     + "can be handed from Vulkan to OpenGL yet");

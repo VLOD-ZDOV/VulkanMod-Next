@@ -3,7 +3,7 @@ package net.vulkanmodnext.client;
 import net.minecraft.client.renderer.texture.AtlasTexture;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.util.ResourceLocation;
-import net.vulkanmodnext.vkimpl.VkContext;
+import net.vulkanmodnext.VulkanBridge;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -74,7 +74,7 @@ public final class MaterialSprites {
      * each sprite lands and a rectangle from the last resource pack would point
      * at whatever is there now.
      */
-    public static void handOver(VkContext context, AtlasTexture atlas) {
+    public static void handOver(VulkanBridge context, AtlasTexture atlas) {
         int[] materials = new int[NAMES.length];
         float[] rects = new float[NAMES.length * 4];
         int found = 0;

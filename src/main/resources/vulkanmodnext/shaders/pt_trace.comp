@@ -45,7 +45,7 @@ layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D outAlbedo;
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outNormalDepth;
 layout(set = 0, binding = 7, r32f)    uniform writeonly image2D outDepth;
 layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D outIndirect;  // Multi-bounce Indirect GI
-layout(set = 0, binding = 9, rgba32f) uniform writeonly image2D outReservoir; // ReSTIR DI reservoir (idx, W, M, 0)
+layout(set = 0, binding = 9, rgba32f) uniform writeonly image2D outReservoir; // ReSTIR DI reservoir (idx, W, M, lightTag)
 layout(set = 0, binding = 10) uniform sampler2D prevNormalDepth;
 layout(set = 0, binding = 11) uniform sampler2D prevReservoir;
 
@@ -69,6 +69,7 @@ const uint MATERIAL_LEAVES           = 9u;
 const uint MASK_PRIMARY   = 0x07u;
 const uint MASK_SECONDARY = 0x0Fu;
 // Opaque + cutout + creatures, excluding translucent water/glass to prevent water self-intersection triangles
+const uint MASK_OPAQUE_TERRAIN = 0x03u;
 const uint MASK_OPAQUE_AND_CREATURES = 0x0Bu;
 
 const float PI = 3.14159265359;
@@ -81,6 +82,26 @@ uint pcgNext(inout uint state) {
 
 float rand01(inout uint state) {
     return float(pcgNext(state)) * (1.0 / 4294967296.0);
+}
+
+float lightTag(vec4 lp) {
+    int ix = int(floor(mod(lp.x + u.worldPhase.x, 64.0))) & 63;
+    int iy = int(floor(mod(lp.y + u.cameraDelta.w, 64.0))) & 63;
+    int iz = int(floor(mod(lp.z + u.worldPhase.y, 64.0))) & 63;
+    int lv = clamp(int(floor(lp.w)) & 31, 0, 15);
+    int bits = (ix << 16) | (iy << 10) | (iz << 4) | lv;
+    return float(bits + 1);
+}
+
+vec3 evalLightColor(int cid) {
+    if (cid == 1) return vec3(1.00, 0.36, 0.08); // lava / magma
+    if (cid == 2) return vec3(1.00, 0.80, 0.42); // glowstone / shroomlight
+    if (cid == 3) return vec3(0.54, 0.94, 1.00); // sea lantern / conduit
+    if (cid == 4) return vec3(0.76, 0.30, 1.00); // nether portal / ender
+    if (cid == 5) return vec3(1.00, 0.18, 0.14); // redstone
+    if (cid == 6) return vec3(0.24, 0.86, 1.00); // soul fire / lantern
+    if (cid == 7) return vec3(0.95, 0.96, 1.00); // end rod / beacon
+    return vec3(1.00, 0.62, 0.26);               // warm torch / fire
 }
 
 // Low-discrepancy R2 sequence per frame + spatial blue-noise-like decorrelation (IGN)
@@ -223,8 +244,9 @@ VertexData fetchVertex(InstanceMeta meta, uint vIdx) {
         uint w6 = buf.data[base + 6u];
         v.light = vec2(float(w6 & 0xFFFFu), float(w6 >> 16u)) * (1.0 / 240.0);
     } else {
-        // Wide chunk block vertex layout (28 bytes): XYZ (0..2), RGBA (3), U (4), V (5), light (6)
-        uint base = vIdx * 7u;
+        // Wide chunk block vertex layout: 28 bytes (7 uints) on 1.12.2, 32 bytes (8 uints) on 1.16.5
+        uint strideWords = ((meta.flags & 0x20u) != 0u) ? 8u : 7u;
+        uint base = vIdx * strideWords;
         v.pos = vec3(
             uintBitsToFloat(buf.data[base + 0u]),
             uintBitsToFloat(buf.data[base + 1u]),
@@ -380,6 +402,12 @@ HitInfo traceScene(vec3 ro, vec3 rd, float tMin, float tMax, uint mask) {
     uint matByte = fetchMaterialByte(meta, i0);
     h.material = matByte & 0x0Fu;
     h.emissionLevel = float((matByte >> 4u) & 0x0Fu) * (1.0 / 15.0);
+    // Solid-layer or emissive blocks (glowstone, sea lantern, packed ice, modded lamps)
+    // must never enter the refractive glass/ice/water branch.
+    if ((h.kind == KIND_SOLID || h.emissionLevel > 0.05)
+            && (h.material == MATERIAL_GLASS || h.material == MATERIAL_ICE || h.material == MATERIAL_WATER)) {
+        h.material = MATERIAL_PLAIN;
+    }
 
     if (h.kind == KIND_CREATURE) {
         // Creatures use entity skin sheets (not the block atlas); shade from their vertex color cleanly.
@@ -567,18 +595,127 @@ vec3 evalEmissive(HitInfo h) {
 }
 
 // Unified local-light target PDF (identical for handheld torch, placed torch, lava, glowstone)
-float evalLightTarget(vec4 lp, vec3 pos, vec3 N, bool isFol, bool nasa) {
+float evalLightTarget(vec4 lp, vec3 pos, vec3 N, bool isFol, bool nasa,
+                      vec3 camFwd, bool flashlight) {
     vec3 toL = lp.xyz - pos;
     float maxR = nasa ? 24.0 : 16.0;
     float d2 = dot(toL, toL);
     if (d2 >= maxR * maxR || d2 <= 0.01) return 0.0;
     float dist = sqrt(d2);
+    float spot = 1.0;
+    if (flashlight && fract(lp.w) > 0.20) {
+        float cosA = dot(-toL / dist, camFwd);
+        spot = smoothstep(0.66, 0.90, cosA) * 1.55;
+        if (spot <= 0.001) return 0.0;
+    }
     float ndl = dot(N, toL / dist);
     float term = (ndl > 0.0) ? ndl : (isFol ? (-ndl * 0.45) : 0.0);
     if (term <= 0.0) return 0.0;
     float win = clamp(1.0 - dist / maxR, 0.0, 1.0);
-    float intensity = (lp.w / 15.0) * 6.8 * u.ptTuning.y;
-    return intensity * (win * win) * term / (d2 + 1.55);
+    float level = float(int(floor(lp.w)) & 31);
+    float intensity = (level / 15.0) * 6.8 * u.ptTuning.y;
+    return intensity * spot * (win * win) * term / (d2 + 1.55);
+}
+
+// Exact stop distance for shadow rays towards a local light source.
+// Full-cube luminous blocks (lava, glowstone/lamp, sea lantern, portal) stop at the
+// analytical surface of the 1x1x1 voxel so they never self-shadow touching blocks.
+float lightStopDist(vec4 lp, vec3 lDir, float dist) {
+    if (fract(lp.w) > 0.05) {
+        return max(dist - 0.28, 0.02);
+    }
+    int cid = (int(floor(lp.w)) >> 5) & 7;
+    if (cid == 1 || cid == 2 || cid == 3 || cid == 4) {
+        float halfCube = 0.5 / max(max(abs(lDir.x), abs(lDir.y)), max(abs(lDir.z), 0.001));
+        return max(dist - (halfCube + 0.04), 0.02);
+    }
+    return max(dist - 0.20, 0.02);
+}
+
+// Fast direct local colored lights for water/ice/glass reflection and refraction hits
+// (so held torches, placed torches, glowstone, lava, and sea lanterns illuminate riverbeds and reflections).
+vec3 evalSpecularHitLocalLights(HitInfo h, vec3 camFwd, bool flashlight, bool nasa, out float weightSum) {
+    weightSum = 0.0;
+    int lightCount = int(u.lightInfo.x + 0.5);
+    if (lightCount <= 0 || h.emissionLevel >= 0.05) {
+        return vec3(0.0);
+    }
+    bool isFol = isFoliageMat(h.material);
+    int topIdx[2] = int[2](-1, -1);
+    float topPHat[2] = float[2](0.0, 0.0);
+    for (int i = 0; i < lightCount; i++) {
+        float pHat = evalLightTarget(u.lights[i], h.pos, h.shadeNormal, isFol, nasa,
+                camFwd, flashlight);
+        if (pHat > 0.0) {
+            weightSum += pHat;
+            if (pHat > topPHat[0]) {
+                topPHat[1] = topPHat[0]; topIdx[1] = topIdx[0];
+                topPHat[0] = pHat; topIdx[0] = i;
+            } else if (pHat > topPHat[1]) {
+                topPHat[1] = pHat; topIdx[1] = i;
+            }
+        }
+    }
+    vec3 sum = vec3(0.0);
+    vec3 shOrigin = h.pos + h.geomNormal * 0.003;
+    for (int k = 0; k < 2; k++) {
+        int idx = topIdx[k];
+        if (idx < 0) break;
+        vec4 lp = u.lights[idx];
+        vec3 toLight = lp.xyz - h.pos;
+        float dist = length(toLight);
+        vec3 lDir = toLight / max(dist, 1e-4);
+        bool isEntityLight = fract(lp.w) > 0.05;
+        uint visMask = isEntityLight ? MASK_PRIMARY : MASK_SECONDARY;
+        float stopDist = lightStopDist(lp, lDir, dist);
+        vec3 vis = traceVisibility(shOrigin, lDir, 0.002, stopDist, visMask);
+        if (any(greaterThan(vis, vec3(0.0)))) {
+            int cid = (int(floor(lp.w)) >> 5) & 7;
+            sum += h.albedo * evalLightColor(cid) * min(topPHat[k], 18.0) * vis;
+        }
+    }
+    return sum;
+}
+
+// 3D hardware-traced volumetric god-rays along primary view ray (temporally smoothed by SVGF)
+vec3 evalVolumetricGodRays(vec3 ro, vec3 rd, float maxRayT, ivec2 px, uint frameIdx, float maxDist) {
+    float strength = u.worldPhase.w;
+    if (strength <= 0.01 || u.sunDir.w <= 0.02 || u.lightInfo.z < 0.5) {
+        return vec3(0.0);
+    }
+    vec3 sDir = normalize(u.sunDir.xyz);
+    float cosTheta = dot(rd, sDir);
+    const float g = 0.72;
+    float denom = max(1.0 + g * g - 2.0 * g * cosTheta, 0.08);
+    float phase = min((1.0 - g * g) / (4.0 * PI * pow(denom, 1.5)), 1.6);
+    if (phase < 0.025) {
+        return vec3(0.0);
+    }
+    float marchDist = min(maxRayT, 68.0);
+    if (marchDist < 1.5) {
+        return vec3(0.0);
+    }
+    const int STEPS = 6;
+    float stepLen = marchDist / float(STEPS);
+    float jitter = r2Sample(px, frameIdx, 5u).x;
+    float scatter = 0.0;
+    for (int i = 0; i < STEPS; i++) {
+        float t = (float(i) + jitter) * stepLen;
+        vec3 p = ro + rd * t;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, tlas,
+                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                MASK_PRIMARY, p, 0.05, sDir, maxDist);
+        rayQueryProceedEXT(rq);
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            float worldY = p.y + u.cameraDelta.w;
+            float density = exp(-max(worldY - 62.0, 0.0) * 0.016);
+            scatter += density;
+        }
+    }
+    float avgVis = scatter / float(STEPS);
+    float distScale = clamp(marchDist / 48.0, 0.0, 1.0);
+    return u.sunColor.rgb * (u.sunDir.w * phase * avgVis * distScale * strength * 0.28);
 }
 
 void main() {
@@ -599,6 +736,10 @@ void main() {
     vec4 nearW = u.invMvp * vec4(ndc, 0.0, 1.0);
     vec4 farW  = u.invMvp * vec4(ndc, 1.0, 1.0);
     vec3 ro = nearW.xyz / nearW.w;
+    vec3 eyePos = ro;
+    vec4 centerFarW = u.invMvp * vec4(0.0, 0.0, 1.0, 1.0);
+    vec3 camFwd = normalize(centerFarW.xyz / centerFarW.w - eyePos);
+    bool flashlightMode = (u.params.w & 0x400u) != 0u;
     vec3 farPos = farW.xyz / farW.w;
     vec3 rd = normalize(farPos - ro);
 
@@ -612,6 +753,8 @@ void main() {
         if (cameraSubmerged) {
             vec3 waterDeep = vec3(0.015, 0.14, 0.24) * (0.20 + 0.85 * u.sunDir.w);
             sky = mix(waterDeep, sky * vec3(0.25, 0.65, 0.85), 0.12);
+        } else {
+            sky += evalVolumetricGodRays(eyePos, rd, 68.0, px, frameIdx, maxDist);
         }
         imageStore(outRadiance, px, vec4(sky, 1.0));
         imageStore(outIndirect, px, vec4(0.0));
@@ -645,12 +788,13 @@ void main() {
     // excludes translucent self-hits (MASK_OPAQUE_AND_CREATURES) so neither water nor ice
     // nor stained glass ever shows internal triangle seams!
     if ((primary.material == MATERIAL_WATER || primary.material == MATERIAL_ICE || primary.material == MATERIAL_GLASS)
-            && !cameraSubmerged) {
+            && !cameraSubmerged && !(primary.material == MATERIAL_WATER && primary.backFace)) {
         vec3 N = primary.shadeNormal;
         float cosI = clamp(dot(-rd, N), 0.0, 1.0);
         float f0 = (primary.material == MATERIAL_WATER) ? 0.025
                 : (primary.material == MATERIAL_ICE ? 0.035 : 0.045);
         float fresnel = schlickFresnel(cosI, f0);
+        bool firstPerson = dot(eyePos.xz, eyePos.xz) < 0.25;
 
         // 1. Reflection ray (clamped above geometric plane, excludes translucent self-hits)
         vec3 reflDir = reflect(rd, N);
@@ -660,6 +804,12 @@ void main() {
         }
         vec3 reflOrigin = primary.pos + primary.geomNormal * 0.012;
         HitInfo reflHit = traceScene(reflOrigin, reflDir, 0.008, maxDist, MASK_OPAQUE_AND_CREATURES);
+        // Never reflect the player's own invisible 1st-person shadow mesh when standing in water
+        if (firstPerson && reflHit.hit && reflHit.kind == KIND_CREATURE
+                && dot(reflHit.pos.xz, reflHit.pos.xz) < 0.85
+                && reflHit.pos.y > -0.25 && reflHit.pos.y < 2.25) {
+            reflHit = traceScene(reflOrigin, reflDir, 0.008, maxDist, MASK_OPAQUE_TERRAIN);
+        }
         vec3 reflCol;
         if (!reflHit.hit) {
             reflCol = evalSky(reflDir, true);
@@ -673,6 +823,8 @@ void main() {
                     rLit += reflHit.albedo * (u.sunColor.rgb * u.sunDir.w * ndl) * vis;
                 }
             }
+            float rLocalW = 0.0;
+            rLit += evalSpecularHitLocalLights(reflHit, camFwd, flashlightMode, nasaMode, rLocalW);
             rLit += reflHit.albedo * evalSky(reflHit.shadeNormal, false) * 0.55;
             reflCol = rLit;
         }
@@ -688,6 +840,12 @@ void main() {
         }
         vec3 refrOrigin = primary.pos - primary.geomNormal * 0.012;
         HitInfo bedHit = traceScene(refrOrigin, refrDir, 0.008, maxDist, MASK_OPAQUE_AND_CREATURES);
+        // Never hit the player's own invisible 1st-person legs/torso standing waist-deep in water
+        if (firstPerson && bedHit.hit && bedHit.kind == KIND_CREATURE
+                && dot(bedHit.pos.xz, bedHit.pos.xz) < 0.85
+                && bedHit.pos.y > -0.25 && bedHit.pos.y < 2.25) {
+            bedHit = traceScene(refrOrigin, refrDir, 0.008, maxDist, MASK_OPAQUE_TERRAIN);
+        }
         vec3 refrCol;
         float sunLit = 0.22 + 0.85 * u.sunDir.w;
         vec3 waterFogCol = vec3(0.022, 0.175, 0.285) * sunLit;
@@ -704,9 +862,12 @@ void main() {
                     bLit += bedHit.albedo * (u.sunColor.rgb * u.sunDir.w * ndl * caust) * vis;
                 }
             }
+            float bLocalW = 0.0;
+            bLit += evalSpecularHitLocalLights(bedHit, camFwd, flashlightMode, nasaMode, bLocalW);
             bLit += bedHit.albedo * evalSky(bedHit.shadeNormal, false) * 0.45;
             if (bedHit.light.x > 0.02) {
-                bLit += bedHit.albedo * vec3(1.0, 0.60, 0.25) * (pow(bedHit.light.x, 2.35) * 1.45 * u.ptTuning.y);
+                float fillScale = mix(1.45, 0.15, clamp(bLocalW * 0.25, 0.0, 1.0));
+                bLit += bedHit.albedo * vec3(1.0, 0.60, 0.25) * (pow(bedHit.light.x, 2.35) * fillScale * u.ptTuning.y);
             }
             if (primary.material == MATERIAL_WATER) {
                 float wDist = min(bedHit.t, 36.0);
@@ -725,6 +886,9 @@ void main() {
         }
 
         vec3 radiance = mix(refrCol, reflCol, clamp(fresnel, 0.02, 0.98));
+        if (!cameraSubmerged) {
+            radiance += evalVolumetricGodRays(eyePos, rd, primary.t, px, frameIdx, maxDist);
+        }
         float maxL = max(radiance.r, max(radiance.g, radiance.b));
         if (maxL > 24.0) radiance *= 24.0 / maxL;
         imageStore(outRadiance, px, vec4(radiance, 1.0));
@@ -737,6 +901,10 @@ void main() {
     int totalSpp = nasaMode ? 2 : 1;
     vec3 directSum = vec3(0.0);
     vec3 indirectSum = vec3(0.0);
+
+    // Checkerboard Indirect GI in standard mode (halves secondary bounce rays while direct shadows
+    // and water stay full resolution every frame; NASA PC mode traces 100% of pixels at 2 SPP!).
+    bool traceIndirect = nasaMode || (((uint(px.x) + uint(px.y) + frameIdx) & 1u) == 0u);
 
     for (int sampleIdx = 0; sampleIdx < totalSpp; sampleIdx++) {
     vec3 directRad = vec3(0.0);
@@ -845,83 +1013,176 @@ void main() {
             }
         }
 
-        // Direct lighting (NEE): Local point lights via ReSTIR DI (bounce 0) & unbiased RIS (bounce >= 1).
-        // Traces exactly 1 local shadow ray per pixel on primary hits (vs 2-3 before) while converging to
-        // full multi-light shadows with identical brightness for handheld torches, placed torches, and lava!
+        // Direct lighting (NEE): Local colored point lights.
+        // On primary hits (bounce 0), trace the top 3 strongest lights deterministically every frame
+        // so 2-3 nearby torches or held+placed torches cast 100% noise-free shadows; any remaining
+        // lights (4+) use Temporal ReSTIR DI. Secondary bounces use fast 1-ray unbiased RIS.
         int lightCount = int(u.lightInfo.x + 0.5);
-        float localVisContrib = 0.0;
+        float localLightWeightSum = 0.0;
         if (lightCount > 0 && curr.emissionLevel < 0.05) {
             bool isFol = isFoliageMat(curr.material);
-            int selIdx = -1;
-            float selPHat = 0.0;
-            float wSum = 0.0;
-            for (int i = 0; i < lightCount; i++) {
-                float pHat = evalLightTarget(u.lights[i], curr.pos, N, isFol, nasaMode);
-                if (pHat > 0.0) {
-                    wSum += pHat;
-                    if (rand01(rng) * wSum < pHat) {
-                        selIdx = i;
-                        selPHat = pHat;
-                    }
-                }
-            }
-            float resW = (selIdx >= 0 && selPHat > 1e-6) ? (wSum / selPHat) : 0.0;
-            float resM = (selIdx >= 0) ? 1.0 : 0.0;
-
-            if (bounce == 0 && sampleIdx == 0) {
-                // Temporal ReSTIR DI reuse from previous frame's reservoir
-                vec3 prevPos = curr.pos + u.cameraDelta.xyz;
-                vec4 prevClip = u.prevMvp * vec4(prevPos, 1.0);
-                vec2 prevUv = (prevClip.xy / max(prevClip.w, 1e-5)) * 0.5 + 0.5;
-                if (u.params.z > 0u && prevClip.w > 0.0
-                        && all(greaterThanEqual(prevUv, vec2(0.0)))
-                        && all(lessThanEqual(prevUv, vec2(1.0)))) {
-                    ivec2 prevPx = clamp(ivec2(prevUv * vec2(size)), ivec2(0), size - 1);
-                    vec4 pND = texelFetch(prevNormalDepth, prevPx, 0);
-                    float expT = length(prevPos);
-                    if (pND.w > 0.0 && dot(N, pND.xyz) > 0.90 && abs(expT - pND.w) / max(expT, 0.25) < 0.05) {
-                        vec4 pRes = texelFetch(prevReservoir, prevPx, 0);
-                        int pIdx = int(pRes.x + 0.5);
-                        if (pIdx >= 0 && pIdx < lightCount && pRes.y > 0.0 && pRes.z > 0.5) {
-                            float pPHat = evalLightTarget(u.lights[pIdx], curr.pos, N, isFol, nasaMode);
-                            if (pPHat > 0.0) {
-                                float pM = min(pRes.z, 12.0);
-                                float wCurr = wSum;
-                                float wPrev = pPHat * pRes.y * pM;
-                                float wComb = wCurr + wPrev;
-                                float mComb = resM + pM;
-                                if (rand01(rng) * wComb < wPrev) {
-                                    selIdx = pIdx;
-                                    selPHat = pPHat;
-                                }
-                                resM = mComb;
-                                resW = (selPHat > 1e-6) ? (wComb / (mComb * selPHat)) : 0.0;
-                            }
+            if (bounce == 0) {
+                int topIdx[3] = int[3](-1, -1, -1);
+                float topPHat[3] = float[3](0.0, 0.0, 0.0);
+                for (int i = 0; i < lightCount; i++) {
+                    float pHat = evalLightTarget(u.lights[i], curr.pos, N, isFol, nasaMode,
+                            camFwd, flashlightMode);
+                    if (pHat > 0.0) {
+                        localLightWeightSum += pHat;
+                        if (pHat > topPHat[0]) {
+                            topPHat[2] = topPHat[1]; topIdx[2] = topIdx[1];
+                            topPHat[1] = topPHat[0]; topIdx[1] = topIdx[0];
+                            topPHat[0] = pHat; topIdx[0] = i;
+                        } else if (pHat > topPHat[1]) {
+                            topPHat[2] = topPHat[1]; topIdx[2] = topIdx[1];
+                            topPHat[1] = pHat; topIdx[1] = i;
+                        } else if (pHat > topPHat[2]) {
+                            topPHat[2] = pHat; topIdx[2] = i;
                         }
                     }
                 }
-            }
-
-            if (selIdx >= 0 && resW > 0.0) {
-                vec4 lp = u.lights[selIdx];
-                vec3 toLight = lp.xyz - curr.pos;
-                float dist = length(toLight);
-                vec3 lDir = toLight / max(dist, 1e-4);
-                float ndl = dot(N, lDir);
-                vec3 shOrigin = (ndl >= 0.0) ? rayOrigin : (curr.pos - curr.geomNormal * 0.004);
-                vec3 vis = traceVisibility(shOrigin, lDir, 0.002, max(dist - 0.65, 0.02), MASK_PRIMARY);
-                if (any(greaterThan(vis, vec3(0.0)))) {
-                    vec3 lightCol = vec3(1.0, 0.62, 0.26);
-                    float contrib = min(selPHat * resW, 18.0);
-                    localVisContrib += contrib * max(vis.r, max(vis.g, vis.b));
-                    bounceAdd += throughput * surfColor * lightCol * contrib * vis;
-                } else if (bounce == 0) {
-                    // Visibility feedback: zero out occluded reservoir weight so next frame drops it
-                    resW = 0.0;
+                for (int k = 0; k < 3; k++) {
+                    int idx = topIdx[k];
+                    if (idx < 0) break;
+                    vec4 lp = u.lights[idx];
+                    vec3 toLight = lp.xyz - curr.pos;
+                    float dist = length(toLight);
+                    vec3 lDir = toLight / max(dist, 1e-4);
+                    float ndl = dot(N, lDir);
+                    vec3 shOrigin = (ndl >= 0.0) ? rayOrigin : (curr.pos - curr.geomNormal * 0.004);
+                    bool isEntityLight = fract(lp.w) > 0.05;
+                    uint visMask = isEntityLight ? MASK_PRIMARY : MASK_SECONDARY;
+                    float stopDist = lightStopDist(lp, lDir, dist);
+                    vec3 vis = traceVisibility(shOrigin, lDir, 0.002, stopDist, visMask);
+                    if (any(greaterThan(vis, vec3(0.0)))) {
+                        int cid = (int(floor(lp.w)) >> 5) & 7;
+                        vec3 lightCol = evalLightColor(cid);
+                        float contrib = min(topPHat[k], 18.0);
+                        bounceAdd += throughput * surfColor * lightCol * contrib * vis;
+                    }
                 }
-            }
-            if (bounce == 0 && sampleIdx == 0) {
-                outResData = vec4(float(selIdx), resW, resM, 0.0);
+
+                // Remaining lights beyond top 3 (only active in rooms with 4+ nearby lights) via Temporal ReSTIR DI
+                if (topIdx[2] >= 0 && lightCount > 3) {
+                    int selIdx = -1;
+                    float selPHat = 0.0;
+                    float wSum = 0.0;
+                    for (int i = 0; i < lightCount; i++) {
+                        if (i == topIdx[0] || i == topIdx[1] || i == topIdx[2]) continue;
+                        float pHat = evalLightTarget(u.lights[i], curr.pos, N, isFol, nasaMode,
+                                camFwd, flashlightMode);
+                        if (pHat > 0.0) {
+                            wSum += pHat;
+                            if (rand01(rng) * wSum < pHat) {
+                                selIdx = i;
+                                selPHat = pHat;
+                            }
+                        }
+                    }
+                    float resW = (selIdx >= 0 && selPHat > 1e-6) ? (wSum / selPHat) : 0.0;
+                    float resM = (selIdx >= 0) ? 1.0 : 0.0;
+                    if (sampleIdx == 0) {
+                        vec3 prevPos = curr.pos + u.cameraDelta.xyz;
+                        vec4 prevClip = u.prevMvp * vec4(prevPos, 1.0);
+                        vec2 prevUv = (prevClip.xy / max(prevClip.w, 1e-5)) * 0.5 + 0.5;
+                        if (u.params.z > 0u && prevClip.w > 0.0
+                                && all(greaterThanEqual(prevUv, vec2(0.0)))
+                                && all(lessThanEqual(prevUv, vec2(1.0)))) {
+                            ivec2 prevPx = clamp(ivec2(prevUv * vec2(size)), ivec2(0), size - 1);
+                            vec4 pND = texelFetch(prevNormalDepth, prevPx, 0);
+                            float expT = length(prevPos);
+                            if (pND.w > 0.0 && dot(N, pND.xyz) > 0.90 && abs(expT - pND.w) / max(expT, 0.25) < 0.05) {
+                                vec4 pRes = texelFetch(prevReservoir, prevPx, 0);
+                                int pIdx = int(pRes.x + 0.5);
+                                float pTag = pRes.w;
+                                if (pTag > 0.5 && pRes.y > 0.0 && pRes.z > 0.5) {
+                                    if (pIdx < 0 || pIdx >= lightCount || abs(lightTag(u.lights[pIdx]) - pTag) > 0.5) {
+                                        pIdx = -1;
+                                        for (int i = 0; i < lightCount; i++) {
+                                            if (abs(lightTag(u.lights[i]) - pTag) < 0.5) {
+                                                pIdx = i;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (pIdx >= 0 && pIdx != topIdx[0] && pIdx != topIdx[1] && pIdx != topIdx[2]) {
+                                        float pPHat = evalLightTarget(u.lights[pIdx], curr.pos, N, isFol, nasaMode,
+                                                camFwd, flashlightMode);
+                                        if (pPHat > 0.0) {
+                                            float pM = min(pRes.z, 12.0);
+                                            float wPrev = pPHat * pRes.y * pM;
+                                            float wComb = wSum + wPrev;
+                                            float mComb = resM + pM;
+                                            if (rand01(rng) * wComb < wPrev) {
+                                                selIdx = pIdx;
+                                                selPHat = pPHat;
+                                            }
+                                            resM = mComb;
+                                            resW = (selPHat > 1e-6) ? (wComb / (mComb * selPHat)) : 0.0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (selIdx >= 0 && resW > 0.0) {
+                        vec4 lp = u.lights[selIdx];
+                        vec3 toLight = lp.xyz - curr.pos;
+                        float dist = length(toLight);
+                        vec3 lDir = toLight / max(dist, 1e-4);
+                        float ndl = dot(N, lDir);
+                        vec3 shOrigin = (ndl >= 0.0) ? rayOrigin : (curr.pos - curr.geomNormal * 0.004);
+                        bool isEntityLight = fract(lp.w) > 0.05;
+                        uint visMask = isEntityLight ? MASK_PRIMARY : MASK_SECONDARY;
+                        float stopDist = lightStopDist(lp, lDir, dist);
+                        vec3 vis = traceVisibility(shOrigin, lDir, 0.002, stopDist, visMask);
+                        if (any(greaterThan(vis, vec3(0.0)))) {
+                            int cid = (int(floor(lp.w)) >> 5) & 7;
+                            vec3 lightCol = evalLightColor(cid);
+                            float contrib = min(selPHat * resW, 18.0);
+                            bounceAdd += throughput * surfColor * lightCol * contrib * vis;
+                        }
+                    }
+                    if (sampleIdx == 0) {
+                        float selTag = (selIdx >= 0 && resW > 0.0) ? lightTag(u.lights[selIdx]) : 0.0;
+                        outResData = vec4(float(selIdx), resW, resM, selTag);
+                    }
+                }
+            } else {
+                // Indirect bounce (>= 1): fast 1-ray unbiased RIS with colored light bleeding
+                int selIdx = -1;
+                float selPHat = 0.0;
+                float wSum = 0.0;
+                for (int i = 0; i < lightCount; i++) {
+                    float pHat = evalLightTarget(u.lights[i], curr.pos, N, isFol, nasaMode,
+                            camFwd, flashlightMode);
+                    if (pHat > 0.0) {
+                        wSum += pHat;
+                        if (rand01(rng) * wSum < pHat) {
+                            selIdx = i;
+                            selPHat = pHat;
+                        }
+                    }
+                }
+                float resW = (selIdx >= 0 && selPHat > 1e-6) ? (wSum / selPHat) : 0.0;
+                if (selIdx >= 0 && resW > 0.0) {
+                    vec4 lp = u.lights[selIdx];
+                    vec3 toLight = lp.xyz - curr.pos;
+                    float dist = length(toLight);
+                    vec3 lDir = toLight / max(dist, 1e-4);
+                    float ndl = dot(N, lDir);
+                    vec3 shOrigin = (ndl >= 0.0) ? rayOrigin : (curr.pos - curr.geomNormal * 0.004);
+                    bool isEntityLight = fract(lp.w) > 0.05;
+                    uint visMask = isEntityLight ? MASK_PRIMARY : MASK_SECONDARY;
+                    float stopDist = lightStopDist(lp, lDir, dist);
+                    vec3 vis = traceVisibility(shOrigin, lDir, 0.002, stopDist, visMask);
+                    if (any(greaterThan(vis, vec3(0.0)))) {
+                        int cid = (int(floor(lp.w)) >> 5) & 7;
+                        vec3 lightCol = evalLightColor(cid);
+                        float contrib = min(selPHat * resW, 18.0);
+                        bounceAdd += throughput * surfColor * lightCol * contrib * vis;
+                    }
+                }
             }
         }
 
@@ -929,7 +1190,8 @@ void main() {
         // and placed torch at identical brightness instead of double-counting placed torches!).
         if (bounce == 0 && curr.light.x > 0.02 && curr.emissionLevel < 0.05) {
             float bl = clamp(curr.light.x, 0.0, 1.0);
-            float fillScale = (lightCount > 0) ? 0.10 : 1.25;
+            float localCoverage = clamp(localLightWeightSum * 0.25, 0.0, 1.0);
+            float fillScale = mix(1.25, 0.10, localCoverage);
             float blPower = pow(bl, 2.35) * fillScale * u.ptTuning.y;
             vec3 warmBlockLight = vec3(1.0, 0.58, 0.24);
             bounceAdd += throughput * surfColor * warmBlockLight * blPower;
@@ -943,7 +1205,7 @@ void main() {
             indirectRad += bounceAdd;
         }
 
-        if (bounce >= maxBounces || u.ptTuning.z <= 0.001) {
+        if (bounce >= maxBounces || u.ptTuning.z <= 0.001 || (bounce == 0 && !traceIndirect)) {
             break;
         }
 
@@ -967,13 +1229,16 @@ void main() {
         if (!nasaMode && maxTp < 0.004) {
             break;
         }
-        // In NASA PC mode: zero shortcuts (never terminate early). Otherwise RR only from bounce >= 4.
-        if (!nasaMode && bounce >= 4) {
-            float p = clamp(maxTp, 0.30, 0.95);
-            if (rand01(rng) > p) {
-                break;
+        // In NASA PC mode: zero shortcuts (never terminate early). Otherwise unbiased RR with smooth distance ramp.
+        if (!nasaMode && bounce >= 1) {
+            float distP = mix(1.0, 0.25, smoothstep(64.0, 96.0, length(curr.pos)));
+            float p = (bounce >= 2) ? clamp(maxTp * distP, 0.15, 0.95) : distP;
+            if (p < 0.999) {
+                if (rand01(rng) > p) {
+                    break;
+                }
+                throughput /= p;
             }
-            throughput /= p;
         }
 
         currRd = nextDir;
@@ -1005,6 +1270,11 @@ void main() {
         vec3 fogDemod = waterFogCol / max(primaryAlbedo, vec3(0.05));
         directRad = mix(directRad * absorb, fogDemod, clamp(fogT, 0.0, 0.96));
         indirectRad *= absorb * (1.0 - clamp(fogT, 0.0, 0.96));
+    } else if (!cameraSubmerged) {
+        vec3 vol = evalVolumetricGodRays(eyePos, rd, primary.t, px, frameIdx, maxDist);
+        if (any(greaterThan(vol, vec3(0.0)))) {
+            directRad += vol / max(primaryAlbedo, vec3(0.08));
+        }
     }
 
     float maxD = max(directRad.r, max(directRad.g, directRad.b));
@@ -1013,6 +1283,6 @@ void main() {
     if (maxI > 16.0) indirectRad *= 16.0 / maxI;
 
     imageStore(outRadiance, px, vec4(directRad, 1.0));
-    imageStore(outIndirect, px, vec4(indirectRad, 1.0));
+    imageStore(outIndirect, px, vec4(indirectRad, traceIndirect ? 1.0 : -1.0));
     imageStore(outReservoir, px, outResData);
 }

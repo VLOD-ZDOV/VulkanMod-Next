@@ -157,7 +157,7 @@ class VertexPackingTest {
      * changing the layout has to face it.
      */
     @Test
-    void textureErrorStaysUnderAQuarterOfATexelOnTheLargestSafeAtlas() {
+    void textureErrorStaysUnderSpriteInsetOnTheLargestSafeAtlas() {
         float texelsAcross = VertexLayout.LARGEST_SAFE_ATLAS;
         float worst = 0.0f;
         for (int i = 0; i <= 4096; i++) {
@@ -165,7 +165,7 @@ class VertexPackingTest {
             float back = (VertexLayout.texture(value) & 0xFFFF) / 65535.0f;
             worst = Math.max(worst, Math.abs(back - value) * texelsAcross);
         }
-        assertTrue(worst < 0.25f, "worst error was " + worst + " texels");
+        assertTrue(worst < 0.01f, "worst error was " + worst + " texels");
     }
 
     /** Coordinates outside the atlas clamp instead of folding to the other edge. */

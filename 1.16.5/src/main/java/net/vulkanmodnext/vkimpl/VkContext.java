@@ -1,6 +1,6 @@
 package net.vulkanmodnext.vkimpl;
 
-import net.vulkanmodnext.VkStack;
+import net.vulkanmodnext.VulkanBridge;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.lwjgl.PointerBuffer;
@@ -16,16 +16,20 @@ import org.lwjgl.vulkan.VkInstance;
 import org.lwjgl.vulkan.VkInstanceCreateInfo;
 import org.lwjgl.vulkan.VkLayerProperties;
 import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDeviceAccelerationStructureFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceFeatures;
+import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
 import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceRayQueryFeaturesKHR;
+import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
 
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 
-import static net.vulkanmodnext.VkStack.push;
+import static net.vulkanmodnext.vkimpl.VkStack.push;
 import static org.lwjgl.system.MemoryUtil.memAddress;
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -55,7 +59,7 @@ import static org.lwjgl.vulkan.VK10.*;
  * <li>The OpenGL function table is the game's, not one built here.</li>
  * </ul>
  */
-public final class VkContext {
+public final class VkContext implements VulkanBridge {
 
     private static final Logger LOGGER = LogManager.getLogger("VulkanModNext/Vulkan");
 
@@ -150,7 +154,20 @@ public final class VkContext {
 
     private boolean multiDrawIndirect;
 
+    private boolean shaderInt64Enabled;
+
+    private boolean computeQueueCapable;
+    private boolean ptStorageImagesCapable;
+
     private boolean glCapsReady;
+
+    public boolean isComputeCapable() {
+        return computeQueueCapable;
+    }
+
+    public boolean isPathTracingCapable() {
+        return isRayTracingActive() && shaderInt64Enabled && computeQueueCapable && ptStorageImagesCapable;
+    }
 
     private boolean glTableReady;
 
@@ -189,6 +206,9 @@ public final class VkContext {
         int supported = VK.getInstanceVersionSupported();
         int major = VK_VERSION_MAJOR(supported);
         int minor = VK_VERSION_MINOR(supported);
+        if (major > 1 || (major == 1 && minor >= 2)) {
+            return org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2;
+        }
         if (major > 1 || (major == 1 && minor >= 1)) {
             return org.lwjgl.vulkan.VK11.VK_API_VERSION_1_1;
         }
@@ -267,7 +287,7 @@ public final class VkContext {
         } catch (OutOfMemoryError e) {
             throw new net.vulkanmodnext.VulkanUnavailableException(
                     "Listing this machine's Vulkan extensions did not fit the "
-                    + net.vulkanmodnext.VkStack.sizeKb() + " KiB of scratch space reserved for it."
+                    + VkStack.sizeKb() + " KiB of scratch space reserved for it."
                     + measureExtensions(handle)
                     + " This is a limit inside the mod, not the memory given to the game.", e);
         }
@@ -524,14 +544,35 @@ public final class VkContext {
     private int findGraphicsQueueFamily(VkPhysicalDevice device, MemoryStack stack) {
         IntBuffer count = stack.mallocInt(1);
         vkGetPhysicalDeviceQueueFamilyProperties(device, count, null);
-        VkQueueFamilyProperties.Buffer families = VkQueueFamilyProperties.mallocStack(count.get(0), stack);
+        VkQueueFamilyProperties.Buffer families = VkQueueFamilyProperties.malloc(count.get(0), stack);
         vkGetPhysicalDeviceQueueFamilyProperties(device, count, families);
+        int graphicsOnly = -1;
         for (int i = 0; i < families.capacity(); i++) {
-            if ((families.get(i).queueFlags() & VK_QUEUE_GRAPHICS_BIT) != 0) {
-                return i;
+            int flags = families.get(i).queueFlags();
+            if ((flags & VK_QUEUE_GRAPHICS_BIT) != 0) {
+                if ((flags & VK_QUEUE_COMPUTE_BIT) != 0) {
+                    return i;
+                }
+                if (graphicsOnly < 0) {
+                    graphicsOnly = i;
+                }
             }
         }
-        return -1;
+        return graphicsOnly;
+    }
+
+    private boolean queueSupportsCompute(VkPhysicalDevice device, int familyIndex, MemoryStack stack) {
+        if (familyIndex < 0) {
+            return false;
+        }
+        IntBuffer count = stack.mallocInt(1);
+        vkGetPhysicalDeviceQueueFamilyProperties(device, count, null);
+        if (familyIndex >= count.get(0)) {
+            return false;
+        }
+        VkQueueFamilyProperties.Buffer families = VkQueueFamilyProperties.malloc(count.get(0), stack);
+        vkGetPhysicalDeviceQueueFamilyProperties(device, count, families);
+        return (families.get(familyIndex).queueFlags() & VK_QUEUE_COMPUTE_BIT) != 0;
     }
 
     public VkPhysicalDevice getPhysicalDevice() {
@@ -563,6 +604,78 @@ public final class VkContext {
     /** Device extensions needed to share images and semaphores with OpenGL (platform specific). */
     private static final String[] INTEROP_EXTENSIONS = Interop.deviceExtensions();
 
+    private static final String[] ACCELERATION_EXTENSIONS = {
+            org.lwjgl.vulkan.KHRAccelerationStructure.VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+            org.lwjgl.vulkan.KHRDeferredHostOperations.VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+    };
+
+    private static final String RAY_QUERY_EXTENSION =
+            org.lwjgl.vulkan.KHRRayQuery.VK_KHR_RAY_QUERY_EXTENSION_NAME;
+
+    private boolean rayTracingEnabled;
+    private boolean rayQuerySupported;
+    private volatile boolean rayTracingBroken;
+    private String rayTracingStatus = "not asked for";
+
+    void noteRayTracingBroken() {
+        rayTracingBroken = true;
+    }
+
+    private void resolveRayTracingSupport(MemoryStack stack) {
+        if (!Boolean.getBoolean("vulkanmodnext.rayTracing")) {
+            rayTracingStatus = "off in the settings";
+            return;
+        }
+        VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.malloc(stack);
+        vkGetPhysicalDeviceProperties(physicalDevice, props);
+        if (props.apiVersion() < org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2) {
+            rayTracingStatus = "needs Vulkan 1.2, this driver reports "
+                    + apiVersionString(props.apiVersion());
+            return;
+        }
+        for (String extension : ACCELERATION_EXTENSIONS) {
+            if (!hasDeviceExtension(stack, extension)) {
+                rayTracingStatus = "driver lacks " + extension;
+                return;
+            }
+        }
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures =
+                VkPhysicalDeviceAccelerationStructureFeaturesKHR.calloc(stack)
+                        .sType(org.lwjgl.vulkan.KHRAccelerationStructure
+                                .VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
+        VkPhysicalDeviceRayQueryFeaturesKHR rqFeatures =
+                VkPhysicalDeviceRayQueryFeaturesKHR.calloc(stack)
+                        .sType(org.lwjgl.vulkan.KHRRayQuery
+                                .VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+                        .pNext(asFeatures.address());
+        VkPhysicalDeviceVulkan12Features vk12 = VkPhysicalDeviceVulkan12Features.calloc(stack)
+                .sType(org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+                .pNext(rqFeatures.address());
+        VkPhysicalDeviceFeatures2 features2 = VkPhysicalDeviceFeatures2.calloc(stack)
+                .sType(org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+                .pNext(vk12.address());
+        org.lwjgl.vulkan.VK11.vkGetPhysicalDeviceFeatures2(physicalDevice, features2);
+
+        if (!asFeatures.accelerationStructure()) {
+            rayTracingStatus = "driver does not offer the accelerationStructure feature";
+            return;
+        }
+        if (!vk12.bufferDeviceAddress()) {
+            rayTracingStatus = "driver does not offer buffer device addresses";
+            return;
+        }
+        if (!queueSupportsCompute(physicalDevice, graphicsQueueFamily, stack)) {
+            rayTracingStatus = "graphics queue family lacks compute support for acceleration structures";
+            return;
+        }
+        rayQuerySupported = rqFeatures.rayQuery()
+                && hasDeviceExtension(stack, RAY_QUERY_EXTENSION);
+        rayTracingEnabled = true;
+        rayTracingStatus = rayQuerySupported
+                ? "acceleration structures and ray query"
+                : "acceleration structures only, no ray query on this driver";
+    }
+
     /** Whatever of the above the driver actually offers; missing ones are simply not asked for. */
     private String[] deviceExtensionsToEnable() {
         java.util.List<String> names = new java.util.ArrayList<>();
@@ -571,6 +684,12 @@ public final class VkContext {
         }
         if (memoryBudgetSupported) {
             names.add(MEMORY_BUDGET_EXTENSION);
+        }
+        if (rayTracingEnabled) {
+            java.util.Collections.addAll(names, ACCELERATION_EXTENSIONS);
+            if (rayQuerySupported) {
+                names.add(RAY_QUERY_EXTENSION);
+            }
         }
         return names.toArray(new String[0]);
     }
@@ -637,9 +756,18 @@ public final class VkContext {
             // driver refused — they all simply did it — which is precisely the
             // sort of thing that works everywhere until the card it does not
             // work on is somebody else's.
-            VkPhysicalDeviceFeatures available = VkPhysicalDeviceFeatures.mallocStack(stack);
+            VkPhysicalDeviceFeatures available = VkPhysicalDeviceFeatures.malloc(stack);
             vkGetPhysicalDeviceFeatures(physicalDevice, available);
             this.multiDrawIndirect = available.multiDrawIndirect();
+            this.shaderInt64Enabled = available.shaderInt64();
+            this.computeQueueCapable = queueSupportsCompute(physicalDevice, graphicsQueueFamily, stack);
+            VkPhysicalDeviceProperties devProps = VkPhysicalDeviceProperties.malloc(stack);
+            vkGetPhysicalDeviceProperties(physicalDevice, devProps);
+            this.ptStorageImagesCapable = devProps.limits().maxPerStageDescriptorStorageImages() >= 6;
+            if (!ptStorageImagesCapable) {
+                LOGGER.warn("Driver supports only {} per-stage storage images (need >= 6); compute path tracing disabled",
+                        devProps.limits().maxPerStageDescriptorStorageImages());
+            }
             // -Dvulkanmodnext.noIndirectFirstInstance=true takes the fallback on
             // a card that does not need it, so that path can be tested at all.
             this.drawIndirectFirstInstance = available.drawIndirectFirstInstance()
@@ -652,10 +780,14 @@ public final class VkContext {
                 LOGGER.warn("This driver cannot draw more than one indirect command at a time; "
                         + "terrain chunks will be drawn one command each");
             }
-            VkPhysicalDeviceFeatures features = VkPhysicalDeviceFeatures.callocStack(stack)
+            if (!shaderInt64Enabled) {
+                LOGGER.warn("Driver lacks shaderInt64; compute path tracing will remain disabled");
+            }
+            VkPhysicalDeviceFeatures features = VkPhysicalDeviceFeatures.calloc(stack)
                     .robustBufferAccess(true)
                     .multiDrawIndirect(multiDrawIndirect)
-                    .drawIndirectFirstInstance(drawIndirectFirstInstance);
+                    .drawIndirectFirstInstance(drawIndirectFirstInstance)
+                    .shaderInt64(shaderInt64Enabled);
 
             VkDeviceCreateInfo deviceInfo = VkDeviceCreateInfo.callocStack(stack)
                     .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
@@ -673,11 +805,32 @@ public final class VkContext {
             // stall and guessing at one.
             this.memoryBudgetSupported = pickApiVersion() >= org.lwjgl.vulkan.VK11.VK_API_VERSION_1_1
                     && hasDeviceExtension(stack, MEMORY_BUDGET_EXTENSION);
-            // Ray tracing is asked for at this point on 1.12.2. It is not asked
-            // for here and cannot be: see pickApiVersion. When it is wanted on
-            // this version the whole of it comes back, together with a newer
-            // LWJGL and the class loader that has to keep that apart from the
-            // game's own.
+            resolveRayTracingSupport(stack);
+            LOGGER.info("Ray tracing: {}", rayTracingStatus);
+            if (rayTracingEnabled) {
+                VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures =
+                        VkPhysicalDeviceAccelerationStructureFeaturesKHR.calloc(stack)
+                                .sType(org.lwjgl.vulkan.KHRAccelerationStructure
+                                        .VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR)
+                                .accelerationStructure(true);
+                VkPhysicalDeviceVulkan12Features vk12 =
+                        VkPhysicalDeviceVulkan12Features.calloc(stack)
+                                .sType(org.lwjgl.vulkan.VK12
+                                        .VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+                                .bufferDeviceAddress(true)
+                                .pNext(asFeatures.address());
+                if (rayQuerySupported) {
+                    VkPhysicalDeviceRayQueryFeaturesKHR rqFeatures =
+                            VkPhysicalDeviceRayQueryFeaturesKHR.calloc(stack)
+                                    .sType(org.lwjgl.vulkan.KHRRayQuery
+                                            .VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+                                    .rayQuery(true)
+                                    .pNext(vk12.address());
+                    deviceInfo.pNext(rqFeatures.address());
+                } else {
+                    deviceInfo.pNext(vk12.address());
+                }
+            }
 
             String[] wanted = deviceExtensionsToEnable();
             if (wanted.length != 0) {
@@ -732,11 +885,8 @@ public final class VkContext {
         if (glTableReady) {
             return;
         }
-        // Asked for rather than created. On 1.12.2 the game's context was made
-        // by LWJGL 2, so nothing in this half had ever built a function table
-        // and it had to call createCapabilities itself. Here the game is LWJGL
-        // 3 and built the table when it opened its window; building a second
-        // one would be a second answer to a question that already has one.
+        // Use Minecraft's own LWJGL 3.2.2 GL capabilities table (delegated to parent classloader)
+        // so we never touch JNIEnv's ThreadLocalUtil function table from LWJGL 3.3.6.
         GLCapabilities caps = GL.getCapabilities();
         if (!Interop.supportedByGL(caps)) {
             throw new IllegalStateException("OpenGL driver lacks " + Interop.glExtensionNames());
@@ -777,8 +927,11 @@ public final class VkContext {
             return;
         }
         long start = System.nanoTime();
-        // Before the first LWJGL Vulkan call on this thread, not merely before
-        // ours: the allocation that overflows is made inside LWJGL.
+        try {
+            Lwjgl3Natives.setup();
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Failed to extract isolated LWJGL 3.3.6 natives", e);
+        }
         VkStack.ensure();
 
         createInstance();
@@ -1039,16 +1192,29 @@ public final class VkContext {
      * how a week of their time goes missing.
      */
     public boolean isRayTracingEnabled() {
-        return false;
+        return rayTracingEnabled;
     }
 
     public boolean isRayQuerySupported() {
-        return false;
+        return rayQuerySupported;
+    }
+
+    @Override
+    public boolean isRayTracingActive() {
+        return rayTracingEnabled && rayQuerySupported && !rayTracingBroken;
+    }
+
+    @Override
+    public boolean creaturesInStructure() {
+        return initialized && terrainRenderer != null
+                && terrainRenderer.creaturesInStructure();
     }
 
     public String rayTracingStatus() {
-        return "not asked for — the LWJGL this version of Minecraft ships (3.2.2) has neither "
-                + "Vulkan 1.2 nor KHR_acceleration_structure";
+        if (!rayTracingEnabled && Boolean.getBoolean("vulkanmodnext.rayTracing")) {
+            return "off for this session — switched on after Vulkan device creation. Restart the game.";
+        }
+        return rayTracingStatus;
     }
 
         public synchronized boolean renderTerrainLayer(int layerOrdinal, int[] chunks, int chunkCount,

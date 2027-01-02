@@ -112,10 +112,11 @@ public final class VertexLayout {
     static final float POSITION_ORIGIN = 8.0f;
 
     /**
-     * Beyond this many pixels across, a sixteen-bit texture coordinate is worth
-     * less than a quarter of a texel and sprite edges start to bleed.
+     * Beyond 1024 pixels across, 16-bit normalised UV rounding error
+     * (0.5 * atlas / 65535 texels) exceeds Minecraft's 0.01-texel sprite inset
+     * and sprite edges cross into neighbouring tiles (white/coloured seams).
      */
-    static final int LARGEST_SAFE_ATLAS = 8192;
+    static final int LARGEST_SAFE_ATLAS = 1024;
 
     /**
      * Settled when this class is loaded, and never afterwards.

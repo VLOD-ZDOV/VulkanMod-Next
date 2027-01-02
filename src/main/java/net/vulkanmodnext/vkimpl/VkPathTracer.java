@@ -63,6 +63,7 @@ final class VkPathTracer {
 
     private final VulkanContextImpl ctx;
     private final int slots;
+    private final long pipelineCacheHandle;
 
     private boolean ready;
     private boolean broken;
@@ -73,6 +74,7 @@ final class VkPathTracer {
     private int svgf1Layout = VK_IMAGE_LAYOUT_UNDEFINED;
     private int lastPtStyle = -1;
     private boolean lastNasaMode = false;
+    private boolean lastFlashlightMode = false;
     private long boundRenderPass;
 
     // Pipelines & layouts
@@ -145,10 +147,17 @@ final class VkPathTracer {
     private double prevViewY;
     private double prevViewZ;
     private boolean hasPrevFrame;
+    private boolean lastCameraInWater;
+    private int lastMaxBounces = -1;
 
-    VkPathTracer(VulkanContextImpl ctx, int slots) {
+    boolean isBroken() {
+        return broken;
+    }
+
+    VkPathTracer(VulkanContextImpl ctx, int slots, long pipelineCacheHandle) {
         this.ctx = ctx;
         this.slots = Math.max(1, slots);
+        this.pipelineCacheHandle = pipelineCacheHandle;
         this.traceSets = new long[this.slots * 2];
         this.temporalSets = new long[this.slots * 2];
         this.atrousSets = new long[this.slots * 4];
@@ -172,6 +181,29 @@ final class VkPathTracer {
     void resetHistory() {
         hasPrevFrame = false;
         ptFrameIndex = 0;
+    }
+
+    /** Frees screen-sized PT storage images when path tracing is off or the world unloads. */
+    void releaseImages() {
+        if (device() == null || radianceImage == 0L) {
+            resetHistory();
+            return;
+        }
+        if (!VkTerrainRenderer.cardStoppedAnswering) {
+            vkDeviceWaitIdle(device());
+        }
+        destroyImages();
+        width = 0;
+        height = 0;
+        imagesInitialized = false;
+        svgf1Layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        for (int s = 0; s < slots; s++) {
+            boundTlas[s] = 0L;
+            boundMetaVersion[s] = -1;
+            boundAtlasView[s] = 0L;
+            boundAtlasSampler[s] = 0L;
+        }
+        resetHistory();
     }
 
     boolean recordCompute(
@@ -205,14 +237,20 @@ final class VkPathTracer {
             return false;
         }
         try {
+            int ptScale = readIntProp("vulkanmodnext.ptRenderScale", 100, 50, 100);
+            int ptW = Math.max(64, (fbWidth * ptScale) / 100);
+            int ptH = Math.max(64, (fbHeight * ptScale) / 100);
             ensurePipelines(renderPass);
-            ensureImages(fbWidth, fbHeight);
+            ensureImages(ptW, ptH);
             updateDescriptorsIfNeeded(slot, rayTracing, tlas, metaBuf, atlasView, atlasSampler);
-            writeUniforms(slot, fbWidth, fbHeight, mvp, viewX, viewY, viewZ,
+            if (!writeUniforms(slot, ptW, ptH, mvp, viewX, viewY, viewZ,
                     sunDir, fogState, rainStrength, timeSeconds,
                     dynamicLights, dynamicLightCount, rayTracing.lastInstanceCount(),
                     rayTracing.effectiveRadiusBlocks(), maxBounces,
-                    materialSprites, materialSpriteCount);
+                    materialSprites, materialSpriteCount)) {
+                resetHistory();
+                return false;
+            }
 
             int currPing = ptFrameIndex & 1;
             int setIdx = slot * 2 + currPing;
@@ -512,7 +550,7 @@ final class VkPathTracer {
         }
     }
 
-    private void writeUniforms(
+    private boolean writeUniforms(
             int slot, int w, int h, float[] mvp,
             double viewX, double viewY, double viewZ,
             float[] sunDir, float[] fogState, float rainStrength, float timeSeconds,
@@ -521,10 +559,10 @@ final class VkPathTracer {
             float[] materialSprites, int materialSpriteCount) {
         long base = uboMapped[slot];
         if (base == 0L) {
-            return;
+            return false;
         }
         if (!invertMatrix4x4(mvp, invMvp)) {
-            identity(invMvp);
+            return false;
         }
         for (int i = 0; i < 16; i++) {
             MemoryUtil.memPutFloat(base + i * 4L, invMvp[i]);
@@ -642,16 +680,31 @@ final class VkPathTracer {
 
         // Exact eye-viewpoint underwater flag from TerrainHooks (never triggers in shallow puddles!)
         boolean cameraInWater = Boolean.getBoolean("vulkanmodnext.cameraInWater");
+        if (cameraInWater != lastCameraInWater) {
+            resetHistory();
+            lastCameraInWater = cameraInWater;
+        }
+        int clampedBounces = Math.max(1, Math.min(6, maxBounces));
+        if (lastMaxBounces >= 0 && lastMaxBounces != clampedBounces) {
+            resetHistory();
+        }
+        lastMaxBounces = clampedBounces;
 
         boolean cloudsOn = !"false".equalsIgnoreCase(System.getProperty("vulkanmodnext.ptClouds", "true"));
         boolean nasaMode = Boolean.getBoolean("vulkanmodnext.ptNasaMode");
+        boolean flashlightMode = Boolean.getBoolean("vulkanmodnext.heldFlashlight");
         if (nasaMode != lastNasaMode) {
             resetHistory();
             lastNasaMode = nasaMode;
         }
+        if (flashlightMode != lastFlashlightMode) {
+            resetHistory();
+            lastFlashlightMode = flashlightMode;
+        }
         int packedFlags = Math.max(1, Math.min(6, maxBounces))
                 | (cloudsOn ? 0x100 : 0)
                 | (nasaMode ? 0x200 : 0)
+                | (flashlightMode ? 0x400 : 0)
                 | ((ptStyle & 0xF) << 12);
 
         // 288: params (uvec4: width, height, frameIndex, maxBounces | flags)
@@ -682,20 +735,22 @@ final class VkPathTracer {
             MemoryUtil.memPutFloat(base + 336L + i * 4L, dynamicLights[i]);
         }
 
-        // 848: worldPhase (worldViewX mod 64, worldViewZ mod 64, materialSpriteCount, 0)
+        // 848: worldPhase (worldViewX mod 64, worldViewZ mod 64, materialSpriteCount, godRaysStrength)
         // Computed in double so water waves and caustics stay world-locked at any coordinate without seams.
         float phaseX = (float) (viewX - Math.floor(viewX / 64.0) * 64.0);
         float phaseZ = (float) (viewZ - Math.floor(viewZ / 64.0) * 64.0);
         int sc = materialSprites != null ? Math.max(0, Math.min(8, materialSpriteCount)) : 0;
+        float godRays = readIntProp("vulkanmodnext.godRays", 45, 0, 100) / 100.0f;
         MemoryUtil.memPutFloat(base + 848L, phaseX);
         MemoryUtil.memPutFloat(base + 852L, phaseZ);
         MemoryUtil.memPutFloat(base + 856L, (float) sc);
-        MemoryUtil.memPutFloat(base + 860L, 0.0f);
+        MemoryUtil.memPutFloat(base + 860L, godRays);
 
         // 864: materialSprites[16] (8 pairs of vec4: rect(minU,minV,maxU,maxV) + info(matId,0,0,0), 256 bytes)
         for (int i = 0; i < sc * 8; i++) {
             MemoryUtil.memPutFloat(base + 864L + i * 4L, materialSprites[i]);
         }
+        return true;
     }
 
     private void ensurePipelines(long renderPass) {
@@ -942,7 +997,7 @@ final class VkPathTracer {
                             .module(mod)
                             .pName(stack.UTF8("main")));
             LongBuffer pPipe = stack.mallocLong(1);
-            check(vkCreateComputePipelines(device(), VK_NULL_HANDLE, info, null, pPipe),
+            check(vkCreateComputePipelines(device(), pipelineCacheHandle, info, null, pPipe),
                     "vkCreateComputePipelines(" + resource + ")");
             return pPipe.get(0);
         } finally {
@@ -1016,7 +1071,7 @@ final class VkPathTracer {
                     .renderPass(renderPass)
                     .subpass(0);
             LongBuffer pPipe = stack.mallocLong(1);
-            check(vkCreateGraphicsPipelines(device(), VK_NULL_HANDLE, info, null, pPipe),
+            check(vkCreateGraphicsPipelines(device(), pipelineCacheHandle, info, null, pPipe),
                     "vkCreateGraphicsPipelines(pt present)");
             presentPipeline = pPipe.get(0);
         } finally {
@@ -1176,7 +1231,7 @@ final class VkPathTracer {
                 }
             }
 
-            VkDescriptorImageInfo.Buffer pCol = imgInfo(stack, nearestSampler, finalView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            VkDescriptorImageInfo.Buffer pCol = imgInfo(stack, linearSampler, finalView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             VkDescriptorImageInfo.Buffer pDep = imgInfo(stack, nearestSampler, depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             VkWriteDescriptorSet.Buffer pw = VkWriteDescriptorSet.calloc(2, stack);
             pw.get(0).sType(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET).dstSet(presentSet).dstBinding(0)
@@ -1425,19 +1480,25 @@ final class VkPathTracer {
     }
 
     void destroy() {
-        if (!ready) {
+        if (device() == null) {
             return;
         }
         if (!VkTerrainRenderer.cardStoppedAnswering) {
             vkDeviceWaitIdle(device());
         }
         destroyImages();
-        for (int s = 0; s < slots; s++) {
-            if (uboMemory[s] != 0L) {
-                vkUnmapMemory(device(), uboMemory[s]);
-                vkDestroyBuffer(device(), uboBuffer[s], null);
-                vkFreeMemory(device(), uboMemory[s], null);
-                uboBuffer[s] = uboMemory[s] = uboMapped[s] = 0L;
+        if (uboMemory != null) {
+            for (int s = 0; s < slots; s++) {
+                if (uboMemory[s] != 0L) {
+                    if (uboMapped[s] != 0L) {
+                        vkUnmapMemory(device(), uboMemory[s]);
+                    }
+                    if (uboBuffer[s] != 0L) {
+                        vkDestroyBuffer(device(), uboBuffer[s], null);
+                    }
+                    vkFreeMemory(device(), uboMemory[s], null);
+                    uboBuffer[s] = uboMemory[s] = uboMapped[s] = 0L;
+                }
             }
         }
         if (descriptorPool != 0L) vkDestroyDescriptorPool(device(), descriptorPool, null);
@@ -1500,7 +1561,7 @@ final class VkPathTracer {
         float b11 = m22 * m33 - m23 * m32;
 
         float det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-        if (Math.abs(det) < 1e-12f) {
+        if (!Float.isFinite(det) || Math.abs(det) < 1e-12f) {
             return false;
         }
         float invDet = 1.0f / det;
@@ -1520,6 +1581,11 @@ final class VkPathTracer {
         inv[13] = ( m00 * b09 - m01 * b07 + m02 * b06) * invDet;
         inv[14] = (-m30 * b03 + m31 * b01 - m32 * b00) * invDet;
         inv[15] = ( m20 * b03 - m21 * b01 + m22 * b00) * invDet;
+        for (int i = 0; i < 16; i++) {
+            if (!Float.isFinite(inv[i])) {
+                return false;
+            }
+        }
         return true;
     }
 

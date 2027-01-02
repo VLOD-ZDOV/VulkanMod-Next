@@ -434,6 +434,16 @@ public final class TerrainHooks {
         }
     }
 
+    /**
+     * Applies deferred {@code loadRenderers()} triggers at the start of {@code setupTerrain},
+     * never mid-{@code renderBlockLayer} where deleting the old {@code ViewFrustum} would leave
+     * deleted {@code RenderChunk} instances (with {@code world == null}) in {@code renderInfos}.
+     */
+    public static void beforeSetupTerrain() {
+        updateVanillaBufferDrop();
+        rebuildForMaterialTags();
+    }
+
     /** Returns true when the Vulkan side took the layer and GL must skip it. */
     public static boolean renderChunkLayer(BlockRenderLayer layer, List<RenderChunk> chunks) {
         long ourStart = System.nanoTime();
@@ -469,8 +479,6 @@ public final class TerrainHooks {
             // diagnosing is the one where we hand the layer straight back and
             // draw nothing: what vanilla offered still has to be visible then.
             lastVanillaChunks = chunks == null ? 0 : chunks.size();
-            updateVanillaBufferDrop();
-            rebuildForMaterialTags();
             // Which animated sprites the frame is going to need. Taken from
             // the solid layer alone: all four layers carry the same chunks,
             // and a chunk with no water in it still has water in its record if
@@ -524,6 +532,7 @@ public final class TerrainHooks {
                 // the game has finished with it — after everything it drew last
                 // frame, before anything Vulkan records this one.
                 SharedDepth.ensure(bridge, mc);
+                ChunkMirror.drainEmptySlots();
                 bridge.beginFrameDepthHandover();
                 long queriedAt = System.nanoTime();
                 captureMatrices();
@@ -997,6 +1006,7 @@ public final class TerrainHooks {
     }
 
     public static void onWorldUnload() {
+        ChunkMirror.clearPendingEmpty();
         VulkanBridge bridge = liveBridge();
         if (bridge != null && bridge.isInitialized()) {
             bridge.onWorldUnload();

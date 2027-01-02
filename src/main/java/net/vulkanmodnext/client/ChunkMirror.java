@@ -1,5 +1,8 @@
 package net.vulkanmodnext.client;
 
+import net.minecraft.client.renderer.chunk.CompiledChunk;
+import net.minecraft.client.renderer.chunk.RenderChunk;
+import net.minecraft.util.BlockRenderLayer;
 import net.vulkanmodnext.VulkanBridge;
 import net.vulkanmodnext.VulkanLoader;
 
@@ -16,6 +19,7 @@ public final class ChunkMirror {
     }
 
     public static void onBufferData(int slot, ByteBuffer data) {
+        bumpSlotGeneration(slot);
         VulkanBridge bridge = TerrainHooks.liveBridge();
         if (bridge != null && bridge.isInitialized()) {
             // Passed straight through rather than duplicated. This runs for
@@ -36,7 +40,14 @@ public final class ChunkMirror {
      */
     public static boolean onWorkerBuild(int slot, ByteBuffer data) {
         VulkanBridge bridge = TerrainHooks.liveBridge();
-        return bridge != null && bridge.isInitialized() && bridge.stageChunkBuffer(slot, data);
+        if (bridge == null || !bridge.isInitialized()) {
+            return false;
+        }
+        boolean staged = bridge.stageChunkBuffer(slot, data);
+        if (staged) {
+            bumpSlotGeneration(slot);
+        }
+        return staged;
     }
 
     /**
@@ -59,6 +70,60 @@ public final class ChunkMirror {
         if (bridge != null && bridge.isInitialized()) {
             bridge.noteChunkLayer(slot, translucent);
         }
+    }
+
+    private static final class PendingEmpty {
+        final RenderChunk chunk;
+        final BlockRenderLayer layer;
+        final int slot;
+        final long expectedGen;
+
+        PendingEmpty(RenderChunk chunk, BlockRenderLayer layer, int slot, long expectedGen) {
+            this.chunk = chunk;
+            this.layer = layer;
+            this.slot = slot;
+            this.expectedGen = expectedGen;
+        }
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, Long> slotGenerations =
+            new java.util.concurrent.ConcurrentHashMap<Integer, Long>();
+    private static final java.util.concurrent.ConcurrentLinkedQueue<PendingEmpty> pendingEmpty =
+            new java.util.concurrent.ConcurrentLinkedQueue<PendingEmpty>();
+
+    private static void bumpSlotGeneration(int slot) {
+        if (slot != ChunkSlots.UNASSIGNED) {
+            slotGenerations.merge(slot, 1L, Long::sum);
+        }
+    }
+
+    /** Queues an emptied layer slot from any Chunk Batcher thread to be retired on the Client thread. */
+    public static void scheduleEmptySlot(RenderChunk chunk, BlockRenderLayer layer, int slot) {
+        if (chunk != null && layer != null && slot != ChunkSlots.UNASSIGNED) {
+            Long gen = slotGenerations.get(slot);
+            pendingEmpty.add(new PendingEmpty(chunk, layer, slot, gen != null ? gen : 0L));
+        }
+    }
+
+    /** Drains emptied layer slots on the Client thread, skipping any slot reused by a newer upload. */
+    public static void drainEmptySlots() {
+        PendingEmpty entry;
+        while ((entry = pendingEmpty.poll()) != null) {
+            Long currentGen = slotGenerations.get(entry.slot);
+            long cur = currentGen != null ? currentGen : 0L;
+            if (cur != entry.expectedGen) {
+                continue;
+            }
+            CompiledChunk compiled = entry.chunk.getCompiledChunk();
+            if (compiled == null || compiled == CompiledChunk.DUMMY || !compiled.isLayerEmpty(entry.layer)) {
+                continue;
+            }
+            onBufferDelete(entry.slot);
+        }
+    }
+
+    public static void clearPendingEmpty() {
+        pendingEmpty.clear();
     }
 
     public static void onBufferDelete(int slot) {
